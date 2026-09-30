@@ -250,7 +250,7 @@ services:
   remnanode:
     container_name: remnanode
     hostname: remnanode
-    image: remnawave/node:latest
+    image: remnawave/node:3.0.0
     network_mode: host
     restart: always
     cap_add:
