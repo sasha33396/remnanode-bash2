@@ -64,7 +64,7 @@ recover_pending_sni() {
     [[ $next =~ ^[0-9a-f]{64}$ && ( $previous == - || $previous =~ ^[0-9a-f]{64}$ ) ]] ||
         die 'Повреждён журнал SNI'
     if [[ -f $SNI/active ]]; then read -r active < "$SNI/active"; fi
-    if [[ $phase == dns-wait ]] && running remnanode-sni &&
+    if [[ $phase == acme-wait || $phase == dns-wait ]] && running remnanode-sni &&
         [[ $(docker_local inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' remnanode-sni) == "$SNI/releases/$next" ]]; then
         if release_health "$SNI/releases/$next" 0; then
             printf '%s\n' "$next" > "$SNI/.active.recovery"
@@ -76,12 +76,14 @@ recover_pending_sni() {
     elif [[ $active == "$next" ]] && release_health "$SNI/releases/$next"; then
         rm -- "$SNI/pending"
     elif [[ $previous != - ]]; then
+        save_sni_logs "$SNI/releases/$next"
         compose "$SNI/releases/$previous" up -d --pull never &&
             release_health "$SNI/releases/$previous" || die 'Не удалось восстановить TLS предыдущего релиза'
         printf '%s\n' "$previous" > "$SNI/.active.recovery"
         mv -fT -- "$SNI/.active.recovery" "$SNI/active"
         rm -- "$SNI/pending"
     else
+        save_sni_logs "$SNI/releases/$next"
         compose "$SNI/releases/$next" down || die 'Не удалось остановить незавершённый SNI'
         if [[ $active == "$next" ]]; then rm -- "$SNI/active"; fi
         rm -- "$SNI/pending"
@@ -93,13 +95,14 @@ collect_sni() {
     SNI_INPUT=()
     if [[ $domain == - ]]; then return 0; fi
     valid_domain "$domain" || die 'Некорректный SNI-домен'
-    log '1. Cloudflare DNS-01   2. Timeweb Cloud DNS-01   3. Импорт PEM   4. Пропустить'
-    read -r -p 'Режим: ' choice
+    log '1. Let’s Encrypt HTTP-01   2. Cloudflare DNS-01   3. Timeweb Cloud DNS-01   4. Импорт PEM   5. Пропустить'
+    choice=$(ask 'Режим' 1)
     case "$choice" in
-        1) mode=cloudflare; token_var=CF_API_TOKEN ;;
-        2) mode=timeweb; token_var=TIMEWEB_API_TOKEN ;;
-        3) mode=pem ;;
-        4) return 0 ;;
+        1) mode=http01 ;;
+        2) mode=cloudflare; token_var=CF_API_TOKEN ;;
+        3) mode=timeweb; token_var=TIMEWEB_API_TOKEN ;;
+        4) mode=pem ;;
+        5) return 0 ;;
         *) die 'Неизвестный режим' ;;
     esac
     if [[ $mode == pem ]]; then
@@ -107,7 +110,7 @@ collect_sni() {
         key=$(ask 'Локальный путь к privkey.pem' '')
         [[ -f $chain && -f $key ]] || die 'Укажите два локальных PEM-файла'
         log 'Импортированная PEM-пара требует внешнего продления.'
-    else
+    elif [[ -n $token_var ]]; then
         token=$(secret "$token_var")
         valid_secret "$token" || die 'Некорректный токен'
         if [[ $mode == cloudflare && ! $token =~ ^([A-Za-z0-9_-]{35,50}|cf(ut|at)_[A-Za-z0-9_-]{32,256})$ ]]; then
@@ -115,11 +118,12 @@ collect_sni() {
         fi
     fi
     log "План SNI: $domain, режим $mode, 127.0.0.1:9443."
+    if [[ $mode == http01 ]]; then log 'Для выпуска и продления направьте DNS домена на этот VPS и обеспечьте публичный доступ к TCP/80.'; fi
     SNI_INPUT=("$mode" "$domain" "$token" "$token_var" "$chain" "$key")
 }
 configure_sni() {
     local prepared=${1:-} zone='' http=0 fingerprint='' candidate_id output deadline=180 previous_id=-
-    local SNI_IN_FLIGHT='' SNI_HEALTH_ERROR=''
+    local SNI_IN_FLIGHT='' SNI_HEALTH_ERROR='' SNI_LOG_SINCE=''
     [[ ! -L $SNI && ! -L $SNI/active ]] || die 'Обнаружена символическая ссылка в конфигурации SNI'
     if [[ $prepared != prepared ]]; then
         collect_sni
@@ -146,10 +150,12 @@ configure_sni() {
             owned_listener 9443 "$(docker_local inspect -f '{{.State.Pid}}' remnanode-sni 2>/dev/null || :)" ||
             die 'TCP/9443 занят другим процессом'
     fi
-    if [[ $(profile_value HTTP) == 1 ]] && ufw status | grep -Fx 'Status: active' >/dev/null; then
+    if [[ $mode == http01 ]] || { [[ $(profile_value HTTP) == 1 ]] && ufw status | grep -Fx 'Status: active' >/dev/null; }; then
         if ! listening 80 || { [[ -n $SNI_PREVIOUS || -n $SNI_IN_FLIGHT ]] &&
             owned_listener 80 "$(docker_local inspect -f '{{.State.Pid}}' remnanode-sni 2>/dev/null || :)"; }; then
             http=1
+        elif [[ $mode == http01 ]]; then
+            die 'TCP/80 занят другой службой. HTTP-01 требует этот порт; для занятого порта выберите DNS-01.'
         else
             log 'TCP/80 уже обслуживается другим процессом. Настройка SNI продолжится без замены HTTP-службы.'
         fi
@@ -171,14 +177,25 @@ configure_sni() {
         validate_pem "$TX/pem/fullchain.pem" "$TX/pem/privkey.pem" "$domain" "$TX/pem"
         fingerprint=$(openssl x509 -in "$TX/pem/fullchain.pem" -noout -fingerprint -sha256)
     fi
-    candidate_id=$({ printf '%s\n' "$domain" "$mode" "$http" "$token"; sha256sum "$BASE/sni/"{Dockerfile,Caddyfile,"$mode.caddy",dnscheck/go.mod,dnscheck/go.sum,dnscheck/main.go} | cut -d' ' -f1
+    local image='caddy:2.11.9-alpine' build_hash
+    if [[ $mode != http01 ]]; then
+        build_hash=$(sha256sum "$BASE/sni/"{Dockerfile,dnscheck/go.mod,dnscheck/go.sum,dnscheck/main.go} | cut -d' ' -f1 | sha256sum | cut -c1-16)
+        image="remnanode-standalone/caddy:$build_hash"
+    fi
+    candidate_id=$({ printf '%s\n' "$domain" "$mode" "$http" "$token" "$image"; sha256sum "$BASE/sni/"{Caddyfile,"$mode.caddy"} | cut -d' ' -f1
         if [[ $mode == pem ]]; then sha256sum "$TX/pem/"{fullchain,privkey}.pem | cut -d' ' -f1; fi
     } | sha256sum | cut -d' ' -f1)
     SNI_NEW="$SNI/releases/$candidate_id"
     install -d -m 0700 "$SNI" "$SNI/releases" "$SNI_NEW"
     write_file "$SNI_NEW/Caddyfile" 0644 < "$BASE/sni/Caddyfile"
     write_file "$SNI_NEW/tls.caddy" 0644 < "$BASE/sni/$mode.caddy"
-    if (( http )); then
+    if [[ $mode == http01 ]]; then
+        write_file "$SNI_NEW/http.caddy" 0644 <<EOF
+http://$domain:80 {
+    respond 404
+}
+EOF
+    elif (( http )); then
         write_file "$SNI_NEW/http.caddy" 0644 <<EOF
 http://$domain {
     bind 0.0.0.0
@@ -201,15 +218,16 @@ EOF
         write_file "$SNI_NEW/privkey.pem" 0600 < "$TX/pem/privkey.pem"
         rm -f -- "$TX/pem/privkey.pem"
     fi
-    local build_hash
-    build_hash=$(sha256sum "$BASE/sni/"{Dockerfile,dnscheck/go.mod,dnscheck/go.sum,dnscheck/main.go} | cut -d' ' -f1 | sha256sum | cut -c1-16)
-    local image="remnanode-standalone/caddy:$build_hash"
     if ! docker_local image inspect "$image" >/dev/null 2>&1; then
-        docker_local build --tag "$image" "$BASE/sni"
+        if [[ $mode == http01 ]]; then
+            docker_local pull "$image"
+        else
+            docker_local build --tag "$image" "$BASE/sni"
+        fi
     fi
     write_file "$SNI_NEW/compose.yaml" 0644 < <(render_sni_compose "$image" "$SNI_NEW")
     compose "$SNI_NEW" config --quiet >/dev/null 2>&1 || die 'Некорректный Compose Caddy'
-    if [[ $mode != pem ]]; then
+    if [[ -n $token_var ]]; then
         docker_local run --rm --entrypoint caddy "$image" list-modules | grep -Fx "dns.providers.$mode" >/dev/null ||
             die 'Модуль выбранного провайдера отсутствует в Caddy'
         compose "$SNI_NEW" run --rm --no-deps --entrypoint dnscheck caddy "$mode" "$zone" ||
@@ -217,35 +235,41 @@ EOF
     fi
     if ! output=$(compose "$SNI_NEW" run --rm --no-deps --entrypoint caddy caddy validate \
         --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1); then
-        redact_sni_log "$SNI_NEW/caddy.env" <<< "$output" >&2
+        redact_sni_log "$SNI_NEW/caddy.env" <<< "$output" | tee "$TX/caddy-validation.log" >&2
         die 'Caddyfile не прошёл валидацию'
     fi
-    if [[ $SNI_PREVIOUS != "$SNI_NEW" ]] || ! running remnanode-sni; then
+    SNI_LOG_SINCE=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+    if [[ $SNI_PREVIOUS != "$SNI_NEW" && $SNI_IN_FLIGHT != "$SNI_NEW" ]] || ! running remnanode-sni; then
         printf '%s %s\n' "$previous_id" "$candidate_id" > "$SNI/.pending.new"
         mv -fT -- "$SNI/.pending.new" "$SNI/pending"
-        ROLLBACK+=(remove_new_sni)
+        ROLLBACK+=(remove_new_sni save_sni_logs)
         AFTER_RESTORE+=(restore_sni)
         if ! compose "$SNI_NEW" up -d --pull never; then
             show_sni_failure
             die 'Не удалось запустить Caddy'
         fi
+    else
+        ROLLBACK+=(save_sni_logs)
     fi
-    log "Проверка HTTPS на 127.0.0.1:9443 для $domain. При DNS-01 Caddy выпускает сертификат в фоне."
-    if ! wait_sni "$domain" "$fingerprint" "$deadline"; then
+    log "Проверка HTTPS на 127.0.0.1:9443 для $domain. Во время ожидания выводятся события Caddy."
+    if ! wait_sni "$domain" "$fingerprint" "$deadline" "$SNI_NEW"; then
         show_sni_failure
-        if [[ $mode == timeweb && ${SNI_WAITING_FOR_TLS:-0} == 1 ]]; then
-            printf '%s %s dns-wait\n' "$previous_id" "$candidate_id" > "$SNI/.pending.new"
+        if [[ $mode != pem && ${SNI_WAITING_FOR_TLS:-0} == 1 ]]; then
+            save_sni_logs
+            printf '%s %s acme-wait\n' "$previous_id" "$candidate_id" > "$SNI/.pending.new"
             mv -fT -- "$SNI/.pending.new" "$SNI/pending"
             commit_transaction
-            log 'TLS ещё не подтверждён. Caddy оставлен запущенным для фоновых попыток DNS-01.'
+            log 'TLS ещё не подтверждён. Caddy оставлен запущенным для фоновых попыток ACME.'
             return 1
         fi
         die 'Caddy не прошёл проверку HTTPS'
     fi
     write_file "$SNI/active" 0600 <<< "$candidate_id"
     rm -f -- "$SNI/pending"
-    if [[ $mode != pem ]]; then
+    if [[ -n $token_var ]]; then
         log 'TLS и права записи DNS подтверждены. Сертификат мог быть получен из существующего тома.'
+    else
+        log "HTTPS /health подтверждён для $domain."
     fi
     commit_transaction
 }
@@ -284,10 +308,16 @@ volumes:
 EOF
 }
 wait_sni() {
-    local domain=$1 expected=$2 seconds=${3:-45} start=$SECONDS result actual
+    local domain=$1 expected=$2 seconds=${3:-45} release=${4:-} start=$SECONDS result actual log_until
     SNI_HEALTH_ERROR='Контейнер Caddy не запущен'
     SNI_WAITING_FOR_TLS=0
     while :; do
+        if [[ -n $release ]]; then
+            log_until=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+            docker_local logs --since "$SNI_LOG_SINCE" --until "$log_until" remnanode-sni 2>&1 |
+                redact_sni_log "$release/caddy.env" | tee -a "$TX/caddy.log" >&2 || :
+            SNI_LOG_SINCE=$log_until
+        fi
         if running remnanode-sni; then
             if result=$(curl -q -sS --noproxy '*' --max-time 5 --resolve "$domain:9443:127.0.0.1" \
                 -o /dev/null -w '%{http_code}' "https://$domain:9443/health" 2>&1); then
@@ -330,11 +360,19 @@ for line in sys.stdin:
 ' "$@"
 }
 show_sni_failure() {
-    local -a env_files=("$SNI_NEW/caddy.env")
+    log "HTTPS/Caddy: ${SNI_HEALTH_ERROR:-контейнер не удалось запустить}" >&2
+}
+save_sni_logs() {
+    local release=${1:-$SNI_NEW} directory=${TX:-$STATE}
+    local -a env_files=("$release/caddy.env")
     if [[ -f ${SNI_PREVIOUS:-}/caddy.env && -n ${SNI_PREVIOUS:-} ]]; then env_files+=("$SNI_PREVIOUS/caddy.env"); fi
     if [[ -f ${SNI_IN_FLIGHT:-}/caddy.env && -n ${SNI_IN_FLIGHT:-} ]]; then env_files+=("$SNI_IN_FLIGHT/caddy.env"); fi
-    log "HTTPS/Caddy: ${SNI_HEALTH_ERROR:-контейнер не удалось запустить}" >&2
-    docker_local logs --tail 30 remnanode-sni 2>&1 | redact_sni_log "${env_files[@]}" >&2 || :
+    install -d -m 0700 "$directory" || return 0
+    if docker_local logs --tail 200 remnanode-sni 2>&1 |
+        redact_sni_log "${env_files[@]}" > "$directory/caddy-last.log"; then
+        log "Последние события Caddy сохранены в $directory/caddy-last.log" >&2
+    fi
+    return 0
 }
 remove_new_sni() {
     if [[ -z $SNI_PREVIOUS ]]; then compose "$SNI_NEW" down && rm -f -- "$SNI/pending"; fi

@@ -1,7 +1,6 @@
 # Adapted from locklance/xray-sni, GPL-3.0. See LICENSE and NOTICE.
 {
     https_port 9443
-    default_bind 127.0.0.1
     auto_https disable_redirects
     admin off
     skip_install_trust

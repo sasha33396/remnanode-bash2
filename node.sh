@@ -54,7 +54,15 @@ main() {
     exec 9>/run/lock/remnanode-standalone.lock
     flock -n 9 || die 'Установщик уже запущен'
     case "$action" in
-        install) configure_node install full ;;
+        install)
+            if [[ -f $NODE/compose.yaml || -f $NODE/docker-compose.yml || -f $NODE/node.env ]] ||
+                docker_local inspect remnanode >/dev/null 2>&1; then
+                log 'Remnanode уже установлен. Открываю только настройку SNI.'
+                configure_sni
+            else
+                configure_node install full
+            fi
+            ;;
         update) configure_node update ;;
         sni) configure_sni ;;
         monitoring) configure_monitoring ;;
