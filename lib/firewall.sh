@@ -10,28 +10,6 @@ HISTORICAL_NETS='178.162.203.0/24, 45.159.79.0/24, 85.17.155.0/24, 185.221.222.0
 GUARD_CHECKSUM=/etc/remnanode-standalone/guard.sha256
 UFW_CHECKSUM=/etc/remnanode-standalone/ufw.sha256
 
-ssh_identity() {
-    local client peer server port extra ancestor=$PPID name pids
-    [[ -n ${SSH_CONNECTION:-} ]] || return 1
-    read -r client peer server port extra <<< "$SSH_CONNECTION"
-    [[ -z $extra ]] && valid_ip "$client" && valid_ip "$server" && valid_port "$peer" && valid_port "$port" || return 1
-    pids=$(ss -H -tnp state established "( src $server and sport = :$port and dst $client and dport = :$peer )") || return 1
-    while [[ $ancestor =~ ^[0-9]+$ && $ancestor -gt 1 && -r /proc/$ancestor/status ]]; do
-        name=$(cat "/proc/$ancestor/comm" 2>/dev/null || :)
-        if [[ $name == sshd || $name == sshd-session || $name == sshd-auth ]] &&
-            [[ $pids =~ pid=$ancestor([^0-9]|$) ]]; then
-            printf '%s %s %s %s\n' "$client" "$peer" "$server" "$port"
-            return 0
-        fi
-        ancestor=$(awk '/^PPid:/{print $2}' "/proc/$ancestor/status" 2>/dev/null || :)
-    done
-    return 1
-}
-local_console() {
-    local line
-    line=$(tty) || return 1
-    [[ $line =~ ^/dev/(tty[0-9]+|ttyS[0-9]+|ttyAMA[0-9]+|hvc[0-9]+|console)$ ]]
-}
 ssh_listener() {
     local port=$1 sockets state listen
     sockets=$(ss -H -ltnp "sport = :$port") || return 1
@@ -47,26 +25,6 @@ firewall_lock() {
     flock -x 8
 }
 firewall_unlock() { exec 8>&-; }
-set_firewall_state() {
-    printf '%s\n' "$2" > "$1/firewall.state.new" && mv -fT "$1/firewall.state.new" "$1/firewall.state"
-}
-ssh_confirm() {
-    local nonce=$1 transaction initial identity client peer server port ic ip is it
-    [[ $nonce =~ ^[a-zA-Z0-9]{8}$ ]] || die 'Некорректный код SSH-проверки'
-    transaction="$STATE/backups/change.$nonce"
-    identity=$(ssh_identity) || die 'Подтверждение требует нового проверяемого SSH-сеанса'
-    firewall_lock
-    [[ -f $transaction/firewall.state && $(cat "$transaction/firewall.state") == waiting ]] ||
-        die 'SSH-проверка завершена или истекла'
-    read -r initial < "$transaction/ssh.identity"
-    read -r client peer server port <<< "$identity"
-    read -r ic ip is it <<< "$initial"
-    [[ $client == "$ic" && $server == "$is" && $port == "$it" && $peer != "$ip" ]] ||
-        die 'Используйте отдельное SSH-подключение без повторного использования ControlMaster'
-    set_firewall_state "$transaction" verified
-    firewall_unlock
-    log 'Новое SSH-подключение подтверждено'
-}
 guard_checksum() {
     nft -s list table inet "$GUARD_TABLE" | sha256sum | cut -d' ' -f1
 }
@@ -90,15 +48,11 @@ valid_ip() {
     python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1]); assert "%" not in sys.argv[1]' "$1" 2>/dev/null
 }
 collect_firewall() {
-    local wanted_port=${1:-} mode=${2:-interactive} previous ssh_connection_port='' remote_client='' default_ssh
+    local wanted_port=${1:-} mode=${2:-interactive} previous ssh_connection_port='' default_ssh
     previous=$(profile_value API_PORT)
-    SSH_INITIAL=''
-    if SSH_INITIAL=$(ssh_identity); then
-        read -r remote_client _ _ ssh_connection_port <<< "$SSH_INITIAL"
-        [[ $remote_client != *:* || $remote_client == ::ffff:* ]] ||
-            die 'Для применения IPv4-политики SSH используйте SSH по IPv4 или консоль VPS.'
-    elif ! local_console; then
-        die 'SSH-контекст не подтверждён. Используйте консоль VPS либо передайте SSH_CONNECTION из непосредственного SSH-сеанса.'
+    if [[ -n ${SSH_CONNECTION:-} ]]; then
+        read -r _ _ _ ssh_connection_port <<< "$SSH_CONNECTION"
+        valid_port "$ssh_connection_port" || die 'Не удалось определить порт из SSH_CONNECTION'
     fi
     default_ssh=${ssh_connection_port:-$(profile_value SSH_PORT)}
     if [[ -z $default_ssh ]]; then
@@ -134,7 +88,7 @@ collect_firewall() {
     ssh_listener "$SSH_PORT" || die 'Нет подтверждённого слушателя SSH на указанном порту'
     [[ $PANEL4 != *:* ]] && valid_ip "$PANEL4" || die 'Требуется IPv4 панели'
     [[ $UDP =~ ^[01]$ ]] || die 'Некорректная настройка UDP 443'
-    log "Firewall: SSH $SSH_PORT от любых IPv4; API $API_PORT от $PANEL4; TCP 80/443 публичны; UDP 443=$UDP"
+    log "Firewall: SSH $SSH_PORT от любых IPv4/IPv6; API $API_PORT от $PANEL4; TCP 80/443 публичны; UDP 443=$UDP"
     log "Метрики: IPv4=${METRICS4:--} (— означает локально); Node Exporter=${MONITOR_NODE:-0}; Speedtest=${MONITOR_SPEED:-0}"
     log 'TCP/9443 только на loopback, SMTP Guard включён, исторический denylist отключён.'
 }
@@ -177,7 +131,6 @@ EOF
         printf '    ip saddr { %s } counter drop\n' "$HISTORICAL_NETS"
     fi
     printf '    tcp dport 9443 counter drop\n'
-    if [[ -n ${SSH_PORT:-} ]]; then printf '    meta nfproto ipv6 tcp dport %s counter drop\n' "$SSH_PORT"; fi
     for family in 4 6; do
         if [[ $family == 4 ]]; then ip=ip; panel=$PANEL4; metrics=$METRICS4; old_panel=${PREVIOUS_PANEL4:-$PANEL4}
         else ip=ip6; panel=$PANEL6; metrics=$METRICS6; old_panel=${PREVIOUS_PANEL6:-$PANEL6}; fi
@@ -278,19 +231,7 @@ EOF
     write_file "$UFW_CHECKSUM" 0600 <<< "$checksum"
     write_firewall_profile
     if (( ban )); then enable_fail2ban; fi
-    if [[ -n $SSH_INITIAL ]]; then
-        printf '%s\n' "$SSH_INITIAL" > "$TX/ssh.identity"
-        set_firewall_state "$TX" waiting
-        firewall_unlock
-        log 'Из НОВОГО SSH-подключения по IPv4 с того же адреса выполните:'
-        printf 'sudo --preserve-env=SSH_CONNECTION bash %q ssh-confirm %s\n' "$BASE/node.sh" "${TX##*.}"
-        await_firewall_confirmation
-        firewall_lock
-    fi
-    [[ $(date +%s) -lt $(cat "$TX/firewall.deadline") ]] || die 'Время подтверждения firewall истекло'
-    mark_firewall_approved "$TX" "$SSH_INITIAL" || die 'Firewall уже восстанавливается или SSH не подтверждён'
     firewall_unlock
-    systemctl stop "$FIREWALL_TIMER.timer" || :
 }
 
 verify_foreign_ufw() {
@@ -318,48 +259,26 @@ foreign_allows() {
     return 1
 }
 
-mark_firewall_approved() {
-    local transaction=$1 identity=$2 expected=verified
-    if [[ -z $identity ]]; then expected=applying; fi
-    [[ $(cat "$transaction/firewall.state") == "$expected" ]] || return 1
-    set_firewall_state "$transaction" approved
-}
-begin_firewall_rollback() {
-    local transaction=$1 reason=$2 current
-    current=$(cat "$transaction/firewall.state") || return 1
-    case "$current:$reason" in
-        rolled-back:*|approved:timer) return 2 ;;
-    esac
-    set_firewall_state "$transaction" restoring
-}
-
-await_firewall_confirmation() {
-    local state
-    while [[ $(date +%s) -lt $(cat "$TX/firewall.deadline") ]]; do
-        state=$(cat "$TX/firewall.state")
-        case "$state" in
-            verified) return 0 ;;
-            waiting) sleep 1 ;;
-            *) die 'Сетевые настройки восстанавливаются' ;;
-        esac
-    done
-    die 'Новый SSH-сеанс не подтверждён в срок'
-}
-
 apply_ufw_rules() {
-    local numbers number source port ssh_marker
+    local numbers number source port ssh_marker ssh6_marker status
     ssh_marker="rns-v2-ssh-$SSH_PORT-ipv4"
-    local foreign_ssh=0
-    if foreign_allows "$SSH_PORT/tcp" || { [[ $SSH_PORT == 22 ]] && foreign_allows OpenSSH; }; then
-        foreign_ssh=1
-    else
-        ufw insert 1 allow from 0.0.0.0/0 to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
-    fi
+    ssh6_marker="rns-v2-ssh-$SSH_PORT-ipv6"
+    ufw prepend allow from 0.0.0.0/0 to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
+    ufw prepend allow from ::/0 to any port "$SSH_PORT" proto tcp comment "$ssh6_marker"
     ufw --force enable
-    (( foreign_ssh )) || ufw status numbered | grep -F "# $ssh_marker" >/dev/null ||
-        die 'Новое управляемое SSH-правило не видно, прежние SSH-правила сохранены'
-    numbers=$(ufw status numbered | awk -v keep="# $ssh_marker" '
-        /# rns-v2-(api|tcp443|udp443|http|metrics-[0-9]+|deny-|ssh[- ]|ssh$)/ && index($0,keep)==0 {
+    status=$(ufw status numbered)
+    if ! awk -v port="$SSH_PORT/tcp" -v openssh="$([[ $SSH_PORT == 22 ]] && printf OpenSSH || :)" '
+        { sub(/^\[[[:space:]]*[0-9]+\][[:space:]]*/, "") }
+        $1 == port || (openssh != "" && $1 == openssh) {
+            sub(/[[:space:]]+#.*$/, "")
+            if ($0 ~ /^[^ ]+[[:space:]]+ALLOW IN[[:space:]]+Anywhere[[:space:]]*$/) ipv4=1
+            if ($0 ~ /^[^ ]+[[:space:]]+\(v6\)[[:space:]]+ALLOW IN[[:space:]]+Anywhere \(v6\)[[:space:]]*$/) ipv6=1
+        }
+        END { exit !(ipv4 && ipv6) }' <<< "$status"; then
+        die 'Разрешающие правила SSH для IPv4 и IPv6 не найдены'
+    fi
+    numbers=$(printf '%s\n' "$status" | awk -v keep="# $ssh_marker" -v keep6="# $ssh6_marker" '
+        /# rns-v2-(api|tcp443|udp443|http|metrics-[0-9]+|deny-|ssh[- ]|ssh$)/ && index($0,keep)==0 && index($0,keep6)==0 {
             sub(/^\[[[:space:]]*/, "", $0); sub(/\].*$/, "", $0); if ($0 ~ /^[0-9]+$/) print
         }' | sort -rn)
     while IFS= read -r number; do
@@ -400,6 +319,7 @@ render_firewall_profile() {
     cat <<EOF
 SSH_PORT=$SSH_PORT
 SSH_IPV4=any
+SSH_IPV6=any
 NODE_VERSION=${INSTALLER_VERSION:-latest}
 API_PORT=$active_port
 PENDING_API_PORT=$pending
@@ -444,7 +364,6 @@ finalize_api_firewall() {
 
 snapshot_firewall() {
     local active=$1 foreign=$2 path enabled=0
-    FIREWALL_TIMER="remnanode-firewall-rollback-${TX##*.}"
     for path in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw \
         "$GUARD" "$GUARD_CHECKSUM" "$UFW_CHECKSUM" "$PROFILE" "/etc/systemd/system/$GUARD_UNIT" \
         /etc/fail2ban/jail.d/remnanode-standalone.local /etc/fail2ban/jail.d/remnanode-sshd.local; do
@@ -463,19 +382,13 @@ snapshot_firewall() {
     if systemctl is-enabled --quiet fail2ban; then jail_enabled=1; fi
     if systemctl is-active --quiet fail2ban; then jail_active=1; fi
     printf '%s\n' "$foreign" > "$TX/foreign.ufw"
-    printf '%s\n' "$(( $(date +%s) + 180 ))" > "$TX/firewall.deadline"
-    set_firewall_state "$TX" applying
     cat > "$TX/restore-firewall.sh" <<EOF
 #!/bin/bash
 set -uo pipefail
 export LC_ALL=C
 umask 077
-$(declare -f set_firewall_state begin_firewall_rollback)
 exec 8>'$STATE/firewall.lock'
 flock -x 8 || exit 1
-begin_firewall_rollback '$TX' "\${1:-timer}"
-transition=\$?
-if (( transition == 2 )); then exit 0; elif (( transition != 0 )); then exit 1; fi
 failed=0
 restore_file() {
     local target=\$1 copy
@@ -512,14 +425,11 @@ if [[ '$jail_active' == 1 ]]; then fail2ban-client reload >/dev/null || failed=1
 elif systemctl is-active --quiet fail2ban; then systemctl stop fail2ban || failed=1; fi
 if [[ '$jail_enabled' == 0 ]] && systemctl is-enabled --quiet fail2ban; then systemctl disable fail2ban || failed=1; fi
 systemctl daemon-reload || failed=1
-if (( failed )); then set_firewall_state '$TX' rollback-failed; exit 1; fi
-set_firewall_state '$TX' rolled-back
+exit "\$failed"
 EOF
-    systemd-run --quiet --unit="$FIREWALL_TIMER" --on-active=180s --timer-property=AccuracySec=1s \
-        /bin/bash "$TX/restore-firewall.sh" timer 8>&- 9>&-
 }
 
 restore_firewall() {
     firewall_unlock
-    /bin/bash "$TX/restore-firewall.sh" failure
+    /bin/bash "$TX/restore-firewall.sh"
 }

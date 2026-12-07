@@ -157,7 +157,7 @@ set -e
     SPEED_IMAGE="sha256:$(printf '%064d' 3)"
     apply_monitoring
     [[ -e $scratch/node-disabled && -e $scratch/speed-enabled ]] || fail 'monitoring enable/disable dispatch'
-    ssh_identity() { printf '192.0.2.1 50000 192.0.2.2 22022\n'; }
+    SSH_CONNECTION='192.0.2.1 50000 192.0.2.2 22022'
     ssh_listener() { [[ $1 == 22022 ]]; }
     valid_ip() { [[ $1 == 192.0.2.3 ]]; }
     : > "$scratch/prompts"
@@ -204,45 +204,6 @@ set -e
 )
 
 (
-    firewall_lock() { :; }
-    firewall_unlock() { :; }
-    tx="$STATE/backups/change.AbCd1234"
-    mkdir -p "$tx"
-    printf '192.0.2.1 50000 192.0.2.2 2222\n' > "$tx/ssh.identity"
-    set_firewall_state "$tx" waiting
-    ssh_identity() { cat "$tx/ssh.identity"; }
-    if (ssh_confirm AbCd1234); then fail 'original connection confirmed itself'; fi
-    ssh_identity() { printf '192.0.2.1 50001 192.0.2.2 2222\n'; }
-    ssh_confirm AbCd1234
-    mark_firewall_approved "$tx" 1
-    if begin_firewall_rollback "$tx" timer; then fail 'timer rolled back approved firewall'; else [[ $? == 2 ]]; fi
-    set_firewall_state "$tx" verified
-    begin_firewall_rollback "$tx" timer
-    if mark_firewall_approved "$tx" 1; then fail 'commit won after rollback acquired ownership'; fi
-)
-
-if command -v flock >/dev/null; then
-    (
-        firewall_lock
-        tx="$STATE/backups/change.AbCd1234"
-        set_firewall_state "$tx" verified
-        (
-            firewall_unlock
-            touch "$scratch/timer.ready"
-            firewall_lock
-            if begin_firewall_rollback "$tx" timer; then fail 'timer bypassed installer lock'; else [[ $? == 2 ]]; fi
-        ) &
-        timer=$!
-        while [[ ! -f $scratch/timer.ready ]]; do sleep 0.02; done
-        mark_firewall_approved "$tx" 1
-        firewall_unlock
-        wait "$timer"
-    )
-else
-    echo 'NOT TESTED: concurrent file locking (flock unavailable)'
-fi
-
-(
     previous=$(printf '%064d' 1)
     next=$(printf '%064d' 2)
     mkdir -p "$SNI/releases/$previous" "$SNI/releases/$next"
@@ -269,4 +230,55 @@ fi
     }
     if discover_acme_zone node.example.com; then fail 'delegated CNAME was accepted'; fi
 )
-printf 'PASS: backup failure, install → update, idempotence, local Docker, SSH confirmation, firewall states, SNI recovery and DNS zone handling\n'
+printf 'PASS: backup failure, install → update, idempotence, local Docker, SNI recovery and DNS zone handling\n'
+
+(
+    SSH_PORT=22022 API_PORT=2222 PANEL4=192.0.2.3 PANEL6=-
+    METRICS4=- METRICS6=- MONITOR_NODE=0 SPEED_REMOTE=0 UDP=0 FOREIGN_UFW=''
+    reject_ipv6=0
+    ufw() {
+        case "$1 ${2:-}" in
+            'insert 1') fail 'numbered insert is invalid on empty UFW' ;;
+            'prepend allow')
+                case "$*" in
+                    *'from 0.0.0.0/0 to any port 22022 proto tcp comment rns-v2-ssh-22022-ipv4')
+                        printf '[ 1] 22022/tcp ALLOW IN Anywhere # rns-v2-ssh-22022-ipv4\n' >> "$scratch/ufw-rules"
+                        ;;
+                    *'from ::/0 to any port 22022 proto tcp comment rns-v2-ssh-22022-ipv6')
+                        if (( reject_ipv6 )); then return 42; fi
+                        printf '[ 2] 22022/tcp (v6) ALLOW IN Anywhere (v6) # rns-v2-ssh-22022-ipv6\n' >> "$scratch/ufw-rules"
+                        ;;
+                    *) fail 'wrong SSH rule' ;;
+                esac
+                ;;
+            '--force enable')
+                [[ $(wc -l < "$scratch/ufw-rules") == 2 ]] || fail 'UFW enabled before both SSH rules'
+                touch "$scratch/ufw-enabled"
+                ;;
+            'status numbered') cat "$scratch/ufw-rules" ;;
+            'status ') printf 'Status: active\n' ;;
+            'allow '*|'deny '*) : ;;
+            *) fail "unexpected UFW call: $*" ;;
+        esac
+    }
+    apply_ufw_rules
+    [[ -e $scratch/ufw-enabled ]] || fail 'UFW was not enabled'
+
+    rm -- "$scratch/ufw-enabled" "$scratch/ufw-rules"
+    set +e
+    (
+        set -e
+        trap - EXIT
+        start_transaction
+        reject_ipv6=1
+        firewall_unlock() { :; }
+        printf 'touch "%s"\n' "$scratch/firewall-restored" > "$TX/restore-firewall.sh"
+        AFTER_RESTORE+=(restore_firewall)
+        apply_ufw_rules
+    )
+    result=$?
+    set -e
+    [[ $result == 42 && -e $scratch/firewall-restored && ! -e $scratch/ufw-enabled ]] ||
+        fail 'SSH rule failure did not restore the transaction before enabling UFW'
+)
+printf 'PASS: both SSH rules precede UFW enable; failure triggers rollback\n'

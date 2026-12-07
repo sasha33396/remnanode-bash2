@@ -45,7 +45,6 @@ main() {
     case "$action" in
         --help|-h) menu; echo 'bash node.sh [install|update|sni|firewall|monitoring|diagnostics]'; return ;;
         diagnostics) diagnostics; return ;;
-        ssh-confirm) require_host; ssh_confirm "${2:-}"; return ;;
         install|update|sni|firewall|monitoring) ;;
         *) die 'Неизвестная команда' ;;
     esac
