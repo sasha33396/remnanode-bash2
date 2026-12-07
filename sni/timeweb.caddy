@@ -1,0 +1,4 @@
+tls {
+    dns timeweb {env.TIMEWEB_API_TOKEN}
+    ca https://acme-v02.api.letsencrypt.org/directory
+}

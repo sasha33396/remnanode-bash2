@@ -1,0 +1,33 @@
+# Adapted from locklance/xray-sni, GPL-3.0. See LICENSE and NOTICE.
+{
+    https_port 9443
+    default_bind 127.0.0.1
+    auto_https disable_redirects
+    admin off
+    skip_install_trust
+    servers 127.0.0.1:9443 {
+        listener_wrappers {
+            proxy_protocol {
+                allow 127.0.0.1/32
+            }
+            tls
+        }
+        protocols h1 h2
+    }
+}
+
+https://{$SNI_DOMAIN}:9443 {
+    bind 127.0.0.1
+    import /etc/remnanode-sni/tls.caddy
+    @health path /health
+    respond @health 200
+    respond "OK" 200
+}
+
+:9443 {
+    bind 127.0.0.1
+    tls internal
+    respond 204
+}
+
+import /etc/remnanode-sni/http.caddy

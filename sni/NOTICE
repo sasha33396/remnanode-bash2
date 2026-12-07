@@ -1,0 +1,6 @@
+Caddyfile adapted from locklance/xray-sni
+https://github.com/locklance/xray-sni
+Upstream local reference: 5f2bb7d29cb2d0e6b6526ed797da0dfa4f0c3aa9
+The adapted template retains the upstream GPL-3.0 license in sni/LICENSE.
+Changes include an explicit loopback bind, optional HTTP, provider-specific
+TLS imports, disabled Caddy admin API, and a minimal fallback response.

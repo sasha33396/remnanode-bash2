@@ -1,0 +1,4 @@
+tls {
+    dns cloudflare {env.CF_API_TOKEN}
+    ca https://acme-v02.api.letsencrypt.org/directory
+}

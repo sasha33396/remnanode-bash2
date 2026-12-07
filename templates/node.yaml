@@ -1,0 +1,25 @@
+services:
+  remnanode:
+    image: ${NODE_IMAGE:?}
+    pull_policy: never
+    container_name: remnanode
+    hostname: remnanode
+    network_mode: host
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    env_file:
+      - node.env
+    environment:
+      NODE_PORT: "${NODE_PORT:?}"
+    volumes:
+      - /var/log/remnanode:/var/log/remnanode
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "5"

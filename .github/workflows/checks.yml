@@ -1,0 +1,35 @@
+name: Проверки установщика
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+jobs:
+  shell:
+    strategy:
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck nftables
+          for f in node.sh lib/*.sh tests/*.sh; do bash -n "$f"; done
+          shellcheck -x -a node.sh lib/*.sh tests/*.sh -e SC2034,SC2154
+          bash tests/unit.sh
+          bash tests/regression.sh
+          sudo unshare --net bash tests/firewall-netns.sh
+  caddy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: |
+          docker --host unix:///run/docker.sock build --target builder -t remnanode-standalone/caddy-builder:ci sni
+          docker --host unix:///run/docker.sock run --rm remnanode-standalone/caddy-builder:ci sh -ec 'cat go.sum; go version -m /usr/bin/caddy; go version -m /usr/bin/dnscheck'
+          docker --host unix:///run/docker.sock build --tag remnanode-standalone/caddy:ci sni
+      - run: bash tests/compose-caddy.sh remnanode-standalone/caddy:ci

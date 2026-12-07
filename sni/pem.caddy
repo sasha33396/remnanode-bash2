@@ -1,0 +1,1 @@
+tls /etc/remnanode-sni/fullchain.pem /etc/remnanode-sni/privkey.pem

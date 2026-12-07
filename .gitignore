@@ -1,0 +1,10 @@
+.env
+.env.*
+node.env
+caddy.env
+*.pem
+*.key
+*.crt
+*.bak
+/backups/
+/tmp/
