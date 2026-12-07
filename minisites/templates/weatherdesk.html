@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Бюро погоды</title><style>@@CSS@@</style></head>
+<body class="weather"><main><header><p>@@HOST@@</p><h1>Бюро погоды</h1></header>
+<article><p>@@NOTE@@</p><h2>@@TITLE@@</h2><p>@@DETAIL@@</p></article>
+<section><h2>Конвертер скорости ветра</h2><div class="row">
+<label>Скорость <input id="speed" type="number" min="0" max="1000" step="any" value="10"></label>
+<label>Единицы <select id="unit"><option value="1">м/с</option><option value="3.6">км/ч</option><option value="1.943844">узлы</option></select></label></div>
+<output id="conversion" aria-live="polite"></output></section></main><script>
+const speed = document.querySelector('#speed');
+const unit = document.querySelector('#unit');
+function convert() {
+  const ms = speed.valueAsNumber / Number(unit.value);
+  const format = value => value.toLocaleString('ru', {maximumFractionDigits: 2});
+  document.querySelector('#conversion').textContent = speed.validity.valid && Number.isFinite(ms)
+    ? format(ms) + ' м/с · ' + format(ms * 3.6) + ' км/ч · ' + format(ms * 1.943844) + ' уз.'
+    : 'Введите число от 0 до 1000.';
+}
+speed.addEventListener('input', convert);
+unit.addEventListener('change', convert);
+convert();
+</script></body></html>

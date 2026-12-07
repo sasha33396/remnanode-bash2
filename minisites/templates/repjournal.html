@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Журнал подходов</title><style>@@CSS@@</style></head>
+<body class="journal"><main><header><p>@@HOST@@</p><h1>Журнал подходов</h1></header>
+<article><h2>@@TITLE@@</h2><p>@@DETAIL@@</p><strong>@@NOTE@@</strong></article>
+<section><h2>Мои подходы</h2>
+<form class="row"><label>Упражнение <input name="exercise" required maxlength="70"></label>
+<label>Повторения <input name="reps" required type="number" min="1" max="200"></label><button>Записать</button></form>
+<output id="summary" aria-live="polite"></output><ul id="entries"></ul></section>
+</main><script>
+const key = 'repjournal.entries.v1';
+const form = document.querySelector('form');
+const list = document.querySelector('#entries');
+let entries = [];
+try {
+  const saved = JSON.parse(localStorage.getItem(key) || '[]');
+  if (Array.isArray(saved)) entries = saved.filter(item => item && typeof item.exercise === 'string' &&
+    Number.isInteger(item.reps) && item.reps > 0 && item.reps <= 200);
+} catch {}
+let sessionOnly = false;
+function render() {
+  list.replaceChildren(...entries.map(({exercise, reps}, index) => {
+    const item = document.createElement('li');
+    item.className = 'row';
+    const remove = document.createElement('button');
+    remove.textContent = 'Удалить';
+    remove.setAttribute('aria-label', 'Удалить подход ' + (index + 1));
+    remove.addEventListener('click', () => { entries.splice(index, 1); save(); });
+    item.append(exercise + ' × ' + reps, remove);
+    return item;
+  }));
+  document.querySelector('#summary').textContent = 'Подходов: ' + entries.length +
+    (sessionOnly ? ' · браузер не разрешил постоянное сохранение' : '');
+}
+function save() {
+  try { localStorage.setItem(key, JSON.stringify(entries)); } catch { sessionOnly = true; }
+  render();
+}
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  const values = new FormData(form);
+  const exercise = values.get('exercise').trim();
+  if (!exercise) return;
+  entries.push({exercise, reps: Number(values.get('reps'))});
+  form.reset();
+  save();
+});
+render();
+</script></body></html>

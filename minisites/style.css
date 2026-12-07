@@ -1,0 +1,28 @@
+*{box-sizing:border-box}
+html{color-scheme:var(--scheme,light)}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:1rem/1.6 var(--type,system-ui,sans-serif)}
+main{max-width:56rem;margin:auto;padding:clamp(1rem,5vw,4rem)}
+header{padding-bottom:1.5rem;border-bottom:1px solid var(--accent)}
+header p{margin:0;color:var(--accent);font-weight:700;letter-spacing:.08em;overflow-wrap:anywhere}
+h1{font-size:clamp(2rem,7vw,4.4rem);line-height:1.04;margin:.35em 0;letter-spacing:-.045em}
+h2{line-height:1.2}
+section,article{margin-block:1.4rem;padding:clamp(1rem,3vw,2rem);background:var(--panel);border-radius:var(--radius,.5rem)}
+button,input,select{font:inherit}
+input:not([type=checkbox]),select{max-width:100%;border:1px solid var(--accent);padding:.45rem;border-radius:.25rem}
+button{cursor:pointer;padding:.55rem .9rem;background:var(--accent);color:var(--button);border:0;border-radius:.3rem;font-weight:700}
+:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+output{display:block;font-weight:700;margin:.6rem 0}
+canvas{display:block;width:100%;height:auto;background:var(--bg);image-rendering:pixelated}
+.row{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap}
+.recipe{--bg:#fff5e3;--ink:#462410;--panel:#fffdf6;--accent:#a32e20;--button:white;--radius:1.6rem;--type:Georgia,serif}
+.recipe article{border-inline-start:.5rem solid var(--accent)}
+.trail{--bg:#dde9dc;--ink:#142c22;--panel:#f4f7ed;--accent:#245b46;--button:white;--radius:.1rem}
+.trail header{background:repeating-linear-gradient(165deg,transparent 0 16px,#245b4612 17px 18px);padding:1rem}
+.weather{--bg:#e4f2fb;--ink:#102c48;--panel:white;--accent:#195480;--button:white;--radius:1.2rem}
+.weather section{border:2px solid var(--accent)}
+.journal{--bg:#f4f0e2;--ink:#252c16;--panel:#fffdf5;--accent:#455e16;--button:white;--type:ui-monospace,monospace}
+.journal ul{padding-left:1.2rem}
+.arcade{--scheme:dark;--bg:#0d1328;--ink:#e7f6ff;--panel:#1b2445;--accent:#83f5cf;--button:#102037;--type:ui-monospace,monospace}
+.arcade canvas{border:2px solid var(--accent);touch-action:manipulation}
+.gallery{--scheme:dark;--bg:#22172c;--ink:#fff5e4;--panel:#352143;--accent:#ffcb86;--button:#2d1834;--radius:0;--type:Georgia,serif}
+.gallery canvas{max-width:36rem;margin:auto}

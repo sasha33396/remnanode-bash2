@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Галерея малого растра</title><style>@@CSS@@</style></head>
+<body class="gallery"><main><header><p>@@HOST@@</p><h1>Галерея малого растра</h1></header>
+<section><h2>@@TITLE@@</h2><p id="description">@@DETAIL@@</p>
+<canvas width="96" height="56" id="art" data-scene="@@NOTE@@" role="img" aria-describedby="description" aria-label="Пиксельный пейзаж"></canvas>
+<p><label>Палитра <select id="palette"><option value="original">Авторская</option><option value="mono">Монохром</option><option value="inverse">Инверсия</option></select></label></p>
+</section></main><script>
+const canvas = document.querySelector('#art');
+const brush = canvas.getContext('2d');
+const palette = document.querySelector('#palette');
+const scenes = {
+  aurora: ['#142744','#28786c','#8ee9a3','#305466','#dceee0','#c05f48'],
+  sunset: ['#522745','#dd654b','#ffb04e','#4c405a','#f7e1c5','#a9493c'],
+  garden: ['#251c42','#3d436f','#98aa82','#37504c','#dce9b2','#bf855d'],
+};
+const colors = scenes[canvas.dataset.scene];
+function rectangle(index, x, y, width, height) {
+  brush.fillStyle = colors[index];
+  brush.fillRect(x, y, width, height);
+}
+function draw() {
+  rectangle(0, 0, 0, 96, 56);
+  for (let x = 0; x < 96; x++) {
+    const y = Math.round(11 + Math.sin(x / 14) * 5);
+    rectangle(1, x, y, 1, 13);
+    rectangle(2, x, y + 2, 1, 2);
+    const hill = Math.round(37 + Math.sin(x / 9) * 4);
+    rectangle(3, x, hill, 1, 56 - hill);
+  }
+  if (canvas.dataset.scene === 'sunset') {
+    rectangle(4, 68, 23, 8, 24);
+    rectangle(5, 65, 20, 14, 4);
+    rectangle(2, 74, 24, 22, 3);
+  } else {
+    rectangle(5, 33, 35, 29, 13);
+    for (let step = 0; step < 7; step++) rectangle(4, 32 + step, 34 - step, 31 - step * 2, 1);
+    for (let x = 37; x < 59; x += 8) rectangle(2, x, 38, 4, 5);
+  }
+}
+palette.addEventListener('change', () => {
+  canvas.style.filter = {original: 'none', mono: 'grayscale(1)', inverse: 'invert(1)'}[palette.value];
+});
+draw();
+</script></body></html>

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Тетрадь троп</title><style>@@CSS@@</style></head>
+<body class="trail"><main><header><p>@@HOST@@</p><h1>Тетрадь троп</h1></header>
+<article><h2>@@TITLE@@</h2><p><strong id="route">@@NOTE@@</strong></p><p>@@DETAIL@@</p></article>
+<section><h2>Оценка времени на маршруте</h2>
+<label for="pace">Скорость без учёта подъёмов, км/ч</label>
+<div class="row"><input id="pace" type="range" min="2" max="6" step=".5" value="4"><output id="duration" for="pace"></output></div>
+<p>Оценка добавляет 10 минут на каждые 100 м набора высоты. Закладывайте время на привалы.</p>
+</section></main><script>
+const [distance, climb] = document.querySelector('#route').textContent.match(/\d+/g).map(Number);
+const pace = document.querySelector('#pace');
+function calculate() {
+  const minutes = Math.round(distance / Number(pace.value) * 60 + climb / 10);
+  document.querySelector('#duration').textContent = pace.value + ' км/ч · около ' + minutes + ' мин';
+}
+pace.addEventListener('input', calculate);
+calculate();
+</script></body></html>

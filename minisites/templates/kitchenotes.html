@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Кухонные заметки</title><style>@@CSS@@</style></head>
+<body class="recipe"><main><header><p>@@HOST@@</p><h1>Кухонные заметки</h1></header>
+<article><h2>@@TITLE@@</h2><p>@@DETAIL@@</p><h3>Ингредиенты</h3><ul id="ingredients"><li>@@NOTE@@</li></ul>
+<button id="reset">Сбросить отметки</button></article></main>
+<script>
+const list = document.querySelector('#ingredients');
+const ingredients = list.textContent.split(' · ');
+list.replaceChildren(...ingredients.map(ingredient => {
+  const item = document.createElement('li');
+  const label = document.createElement('label');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  label.append(checkbox, ' ' + ingredient);
+  item.append(label);
+  return item;
+}));
+document.querySelector('#reset').addEventListener('click', () => {
+  list.querySelectorAll('input').forEach(box => { box.checked = false; });
+});
+</script></body></html>

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Орбитальный сканер</title>
+<style>@@CSS@@
+#field{display:grid;grid-template-columns:repeat(4,1fr);gap:.5rem;max-width:28rem}
+#field button{min-width:0;padding:0;aspect-ratio:1;background:#27345e;color:#b9cee8}
+#field .signal{background:#83f5cf;color:#102037}
+</style></head>
+<body class="arcade"><main><header><p>@@HOST@@</p><h1>Орбитальный сканер</h1></header>
+<section id="mission" data-rules="@@NOTE@@"><h2>@@TITLE@@</h2><p>@@DETAIL@@ Нажимайте на светящуюся клетку.</p>
+<button id="start">Начать раунд</button><output id="score" aria-live="polite">Готовность к запуску</output><div id="field"></div></section>
+</main><script>
+const [target, seconds] = document.querySelector('#mission').dataset.rules.split(',').map(Number);
+const field = document.querySelector('#field');
+const score = document.querySelector('#score');
+let points, active, deadline, timer;
+function next() {
+  const options = cells.filter(cell => cell !== active);
+  active?.classList.remove('signal');
+  active = options[Math.floor(Math.random() * options.length)];
+  active.classList.add('signal');
+}
+function finish(text) {
+  clearInterval(timer);
+  active?.classList.remove('signal');
+  active = null;
+  score.textContent = text;
+}
+const cells = Array.from({length: 16}, (_, index) => {
+  const cell = document.createElement('button');
+  cell.textContent = '·';
+  cell.setAttribute('aria-label', 'Клетка ' + (index + 1));
+  cell.addEventListener('click', () => {
+    if (cell !== active || Date.now() >= deadline) return;
+    points += 1;
+    if (points >= target) finish('Миссия выполнена!');
+    else { next(); tick(); }
+  });
+  field.append(cell);
+  return cell;
+});
+function tick() {
+  const remaining = Math.ceil((deadline - Date.now()) / 1000);
+  if (remaining <= 0) finish('Время вышло. Сигналов: ' + points);
+  else score.textContent = points + ' / ' + target + ' · ' + remaining + ' с';
+}
+document.querySelector('#start').addEventListener('click', () => {
+  clearInterval(timer);
+  points = 0;
+  deadline = Date.now() + seconds * 1000;
+  next();
+  tick();
+  timer = setInterval(tick, 200);
+});
+</script></body></html>
