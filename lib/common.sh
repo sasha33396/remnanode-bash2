@@ -5,11 +5,11 @@ log() { printf '%s\n' "$*"; }
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 confirm() {
     local reply
-    read -r -p "$1 [y/N] " reply && [[ $reply == y || $reply == Y ]]
+    reply=$(ask_flag "$1" 0) && [[ $reply == 1 ]]
 }
 default_yes() {
     local reply
-    read -r -p "$1 [Y/n] " reply && [[ -z $reply || $reply == y || $reply == Y ]]
+    reply=$(ask_flag "$1" 1) && [[ $reply == 1 ]]
 }
 ask() {
     local reply
@@ -26,13 +26,16 @@ valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 valid_tag() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9_.-]+)?$ ]]; }
 valid_node_tag() { [[ $1 == latest ]] || valid_tag "$1"; }
 ask_flag() {
-    local answer
-    answer=$(ask "$1 (y/n)" "$2") || return 1
-    case "${answer,,}" in
-        y|yes|1) printf '1\n' ;;
-        n|no|0) printf '0\n' ;;
-        *) die 'Введите y или n' ;;
-    esac
+    local answer default=n
+    if [[ $2 == 1 ]]; then default=y; fi
+    while answer=$(ask "$1 (y/n)" "$default"); do
+        case "${answer,,}" in
+            y|yes|1) printf '1\n'; return 0 ;;
+            n|no|0) printf '0\n'; return 0 ;;
+            *) printf 'Введите y или n.\n' >&2 ;;
+        esac
+    done
+    return 1
 }
 valid_secret() { [[ $1 =~ ^[A-Za-z0-9_./+=:@-]+$ ]]; }
 listening() { [[ -n $(ss -H -ltn "sport = :$1") ]]; }

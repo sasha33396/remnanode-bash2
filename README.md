@@ -4,10 +4,25 @@
 
 ## Установка и обновление
 
-Скопируйте **весь каталог** с проверенной ревизией на изолированный VPS. Для настройки firewall держите доступ к консоли. При входе по SSH передайте `SSH_CONNECTION` через sudo из непосредственного SSH-сеанса.
+На чистом Ubuntu VPS выполните:
 
 ```bash
-cd remnanode-bash2
+(
+    dir=/opt/remnanode-bash2
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        printf '%s\n' 'Путь /opt/remnanode-bash2 уже существует. Для обновления: cd /opt/remnanode-bash2 && sudo git pull --ff-only'
+        exit 1
+    fi
+    sudo git clone --depth 1 --branch feature/standalone-v2 https://github.com/sasha33396/remnanode-bash2.git "$dir" &&
+        cd "$dir" &&
+        sudo --preserve-env=SSH_CONNECTION bash ./node.sh install
+)
+```
+
+Для работы с уже установленной копией:
+
+```bash
+cd /opt/remnanode-bash2
 sudo --preserve-env=SSH_CONNECTION bash ./node.sh
 sudo --preserve-env=SSH_CONNECTION bash ./node.sh install
 sudo --preserve-env=SSH_CONNECTION bash ./node.sh update

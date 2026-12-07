@@ -15,6 +15,11 @@ if valid_port 080 || valid_port 65536 || valid_port -1; then fail 'invalid port'
 valid_domain node.example.com && valid_tag 3.0.0 || fail 'valid parameters'
 valid_node_tag latest && valid_node_tag 3.4.6 || fail 'Remnanode tags'
 if valid_domain 'example.com;quit' || valid_tag latest; then fail 'invalid parameters'; fi
+[[ $(ask_flag 'Тест?' 1 <<< '') == 1 ]] || fail 'Enter did not select yes'
+[[ $(ask_flag 'Тест?' 0 <<< '') == 0 ]] || fail 'Enter did not select no'
+[[ $(ask_flag 'Тест?' 0 <<< $'д\n?\nY' 2>/dev/null) == 1 ]] || fail 'invalid input did not retry'
+if confirm 'Тест?' <<< $'н\n' 2>/dev/null; then fail 'confirmation default was not no'; fi
+default_yes 'Тест?' <<< $'д\n' 2>/dev/null || fail 'default-yes confirmation did not retry'
 
 file="$scratch/config"
 printf 'old\n' > "$file"
