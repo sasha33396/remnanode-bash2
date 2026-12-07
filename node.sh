@@ -25,6 +25,7 @@ Remnanode Standalone Installer 2.0
 3. Настроить SNI и сертификаты
 4. Настроить Firewall
 5. Диагностика
+6. Настроить мониторинг
 0. Выход
 MENU
 }
@@ -37,14 +38,15 @@ main() {
         case "$choice" in
             1) action=install ;; 2) action=update ;; 3) action=sni ;;
             4) action=firewall ;; 5) action=diagnostics ;; 0) return 0 ;;
+            6) action=monitoring ;;
             *) die 'Неизвестный пункт меню' ;;
         esac
     fi
     case "$action" in
-        --help|-h) menu; echo 'bash node.sh [install|update|sni|firewall|diagnostics]'; return ;;
+        --help|-h) menu; echo 'bash node.sh [install|update|sni|firewall|monitoring|diagnostics]'; return ;;
         diagnostics) diagnostics; return ;;
         ssh-confirm) require_host; ssh_confirm "${2:-}"; return ;;
-        install|update|sni|firewall) ;;
+        install|update|sni|firewall|monitoring) ;;
         *) die 'Неизвестная команда' ;;
     esac
     require_host
@@ -55,11 +57,14 @@ main() {
     case "$action" in
         install|update) configure_node "$action" ;;
         sni) configure_sni ;;
+        monitoring) configure_monitoring ;;
         firewall)
+            INSTALLER_VERSION=$(installer_version)
+            collect_monitoring saved
             collect_firewall
             confirm 'Применить показанный план Firewall?' || return 0
             start_transaction
-            apply_firewall
+            apply_firewall 1
             commit_transaction
             ;;
     esac

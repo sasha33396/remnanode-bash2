@@ -48,22 +48,34 @@ fi
 set +e
 (
     set -e
-    ask() { printf '%s\n' "$2"; }
+    ask() {
+        if [[ $1 == 'Порт API Remnanode' && -f $scratch/change-port ]]; then printf '2225\n'
+        else printf '%s\n' "$2"; fi
+    }
     confirm() { [[ $1 == 'Применить план '* ]]; }
     default_yes() { return 1; }
     secret() { printf 'test-key-with-$-and-#' ; }
-    collect_firewall() { :; }
+    collect_firewall() { API_PORT=$1; }
     verify_live_guard() { return 0; }
     verify_live_ufw() { return 0; }
     profile_value() { if [[ $1 == API_PORT ]]; then printf 2222; fi; }
     ufw() { printf 'Status: active\n'; }
-    apply_firewall() { :; }
+    apply_firewall() {
+        [[ $1 == 1 ]] || fail 'Fail2Ban was not selected'
+        printf '%s → %s\n' "$PREVIOUS_API_PORT" "$API_PORT" >> "$scratch/api-ports"
+    }
+    finalize_api_firewall() { printf '%s\n' "$API_PORT" > "$scratch/closed-old-port"; }
     ensure_docker() { :; }
     prepare_node_log_directory() { :; }
     configure_node_logrotate() { :; }
+    enable_bbr() { :; }
+    swap_plan() { printf 'пропустить\n'; }
+    collect_monitoring() { MONITOR_NODE=0 MONITOR_SPEED=0; }
+    apply_monitoring() { :; }
+    write_firewall_profile() { :; }
     listening() { return 1; }
     running() { [[ $1 == remnanode && -f $scratch/noderunning ]]; }
-    wait_node() { [[ $1 == 2222 && $2 == sha256:* && -f $scratch/noderunning ]]; }
+    wait_node() { [[ $1 == "$(node_value NODE_PORT)" && $2 == sha256:* && -f $scratch/noderunning ]]; }
     stat() {
         case "${@: -1}" in
             */compose.yaml) echo '644:0' ;;
@@ -79,6 +91,7 @@ set +e
                 printf 'sha256:%s\n' "${*: -1}" | sed 's@sha256:remnanode-standalone/node:@sha256:@'
             elif [[ -f $scratch/repository-image ]]; then image_id; else return 1; fi
         elif [[ $1 == pull ]]; then
+            [[ $2 == remnawave/node:latest ]] || fail 'default image is not latest'
             if [[ -f $scratch/publish ]]; then printf '%s\n' "$new" > "$scratch/repository-image"
             else printf '%s\n' "$old" > "$scratch/repository-image"; fi
         elif [[ $1 == inspect ]]; then
@@ -98,6 +111,7 @@ set +e
         esac
     }
     configure_node install
+    [[ $(node_value NODE_VERSION) == latest ]] || fail 'latest was not persisted'
     [[ $(saved_node_key) == 'test-key-with-$-and-#' ]] || fail 'saved SECRET_KEY decoded incorrectly'
     secret() { fail 'installer requested an existing secret again'; }
     configure_node install
@@ -106,13 +120,71 @@ set +e
     configure_node update
     [[ $(cat "$scratch/noderunning") == "$new" && $(saved_node_key) == 'test-key-with-$-and-#' ]] ||
         fail 'install-to-update lost the image or secret'
+    touch "$scratch/change-port"
+    configure_node update
+    grep -Fxq '2222 → 2225' "$scratch/api-ports" || fail 'API transition did not stage both ports'
+    [[ $(cat "$scratch/closed-old-port") == 2225 ]] || fail 'API transition was not finalized'
     touch "$scratch/invalid"
     configure_node update
 )
 result=$?
 set -e
 [[ $result == 1 ]] || fail 'installer error result'
-[[ $(wc -l < "$scratch/starts") -eq 2 ]] || fail 'installer started node after invalid Compose'
+[[ $(wc -l < "$scratch/starts") -eq 3 ]] || fail 'installer started node after invalid Compose'
+
+(
+    profile_value() { :; }
+    systemctl() { return 1; }
+    running() { return 1; }
+    valid_ip() { [[ $1 == 198.51.100.12 || $1 == 192.0.2.3 ]]; }
+    ask() {
+        local answer
+        printf '%s\n' "$1" >> "$scratch/prompts"
+        read -r answer || fail 'unexpected extra question'
+        printf '%s\n' "${answer:-$2}"
+    }
+    collect_monitoring install <<< $'n\nn'
+    [[ $MONITOR_NODE == 0 && $MONITOR_SPEED == 0 && $METRICS4 == - ]] || fail 'monitoring defaults'
+    [[ $(wc -l < "$scratch/prompts") -eq 2 ]] || fail 'unexpected monitoring IPv4 prompt'
+    collect_monitoring monitoring <<< $'y\nn\n198.51.100.12'
+    [[ $MONITOR_NODE == 1 && $MONITOR_SPEED == 0 && $METRICS4 == 198.51.100.12 ]] || fail 'monitoring selection'
+    [[ $(wc -l < "$scratch/prompts") -eq 5 ]] || fail 'monitoring IPv4 was asked more than once'
+    collect_monitoring monitoring <<< $'n\nY\n'
+    [[ $MONITOR_NODE == 0 && $MONITOR_SPEED == 1 && $METRICS4 == - && $SPEED_REMOTE == 0 ]] ||
+        fail 'blank IPv4 exposed Speedtest'
+    disable_node_exporter() { : > "$scratch/node-disabled"; }
+    install_speedtest() { [[ $1 == "$SPEED_IMAGE" ]] && : > "$scratch/speed-enabled"; }
+    SPEED_IMAGE="sha256:$(printf '%064d' 3)"
+    apply_monitoring
+    [[ -e $scratch/node-disabled && -e $scratch/speed-enabled ]] || fail 'monitoring enable/disable dispatch'
+    ssh_identity() { printf '192.0.2.1 50000 192.0.2.2 22022\n'; }
+    ssh_listener() { [[ $1 == 22022 ]]; }
+    valid_ip() { [[ $1 == 192.0.2.3 ]]; }
+    : > "$scratch/prompts"
+    collect_firewall 2225 <<< $'\n192.0.2.3\ny'
+    [[ $(wc -l < "$scratch/prompts") -eq 3 && $SSH_PORT == 22022 && $API_PORT == 2225 && $UDP == 1 &&
+        $PANEL6 == - && $METRICS6 == - && $HTTP == 1 && $SMTP == 1 && $DENYLIST == 0 ]] ||
+        fail 'simplified firewall prompts or defaults'
+    render_fail2ban > "$scratch/jail"
+    for line in 'port = 22022' 'enabled = true' 'backend = systemd' 'maxretry = 5' 'findtime = 10m' \
+        'bantime = 1h' 'bantime.increment = true' 'bantime.maxtime = 24h'; do
+        grep -Fxq "$line" "$scratch/jail" || fail "missing jail setting: $line"
+    done
+)
+
+(
+    memory_kib() { printf '%s\n' "$fixture_memory"; }
+    free_root_kib() { printf '%s\n' "$fixture_free"; }
+    swap_configured() { [[ $existing == 1 ]]; }
+    fixture_memory=2097151 fixture_free=2621440 existing=0
+    [[ $(swap_plan) == 'создать 2 ГиБ' ]] || fail 'low memory did not select swap'
+    existing=1
+    [[ $(swap_plan) != 'создать 2 ГиБ' ]] || fail 'existing swap was ignored'
+    existing=0 fixture_free=2621439
+    [[ $(swap_plan) != 'создать 2 ГиБ' ]] || fail 'insufficient disk was ignored'
+    fixture_free=2621440 fixture_memory=2097152
+    [[ $(swap_plan) != 'создать 2 ГиБ' ]] || fail '2 GiB threshold is inclusive'
+)
 
 (
     TX="$scratch"

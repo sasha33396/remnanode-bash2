@@ -10,14 +10,13 @@ saved_node_key() {
     if [[ $value == \'*\' ]]; then value=${value:1:-1}; fi
     printf '%s' "$value"
 }
-protect_node_configuration() {
+inspect_node_configuration() {
     local actual expected=''
     [[ -f $NODE/compose.yaml ]] || return 0
     actual=$(sha256sum "$NODE/compose.yaml" | cut -d' ' -f1)
     if [[ -f $NODE/.standalone-compose.sha256 ]]; then read -r expected < "$NODE/.standalone-compose.sha256"; fi
     [[ $actual == "$expected" ]] || cmp -s "$NODE/compose.yaml" "$BASE/templates/node.yaml" ||
-        confirm 'Compose содержит ручные изменения или неизвестного владельца. Сохранить резервную копию и заменить?' ||
-        die 'Существующий Compose сохранён'
+        log 'Compose содержит ручные изменения. Подтверждение плана разрешит сохранить копию и заменить файл.'
 }
 pin_node_image() {
     local id=$1 tag
@@ -28,9 +27,94 @@ pin_node_image() {
     fi
     printf '%s' "$tag"
 }
+installer_version() {
+    local saved
+    saved=$(profile_value NODE_VERSION)
+    if [[ -z $saved ]]; then saved=$(node_value NODE_VERSION); fi
+    printf '%s\n' "${saved:-latest}"
+}
+collect_monitoring() {
+    local mode=$1
+    MONITOR_NODE=$(profile_value NODE_EXPORTER)
+    MONITOR_SPEED=$(profile_value SPEEDTEST_EXPORTER)
+    SPEED_IMAGE=$(profile_value SPEEDTEST_DIGEST)
+    METRICS4=$(profile_value METRICS4)
+    if [[ -z $MONITOR_NODE ]]; then
+        if systemctl is-active --quiet remnanode-node-exporter; then MONITOR_NODE=1; else MONITOR_NODE=0; fi
+    fi
+    if [[ -z $MONITOR_SPEED ]]; then
+        if running remnanode-speedtest; then MONITOR_SPEED=1; else MONITOR_SPEED=0; fi
+    fi
+    [[ $MONITOR_NODE =~ ^[01]$ && $MONITOR_SPEED =~ ^[01]$ ]] || die 'Повреждён профиль мониторинга'
+    if [[ $mode == install || $mode == monitoring ]]; then
+        MONITOR_NODE=$(ask_flag 'Установить Node Exporter?' "$MONITOR_NODE")
+        MONITOR_SPEED=$(ask_flag 'Установить Speedtest Exporter?' "$MONITOR_SPEED")
+        if (( MONITOR_NODE || MONITOR_SPEED )); then
+            METRICS4=$(ask 'IPv4 мониторинга (пусто или -: только локально)' "${METRICS4:--}")
+        fi
+    fi
+    if (( ! MONITOR_NODE && ! MONITOR_SPEED )); then METRICS4=-; fi
+    METRICS4=${METRICS4:--}
+    [[ $METRICS4 == - ]] || { [[ $METRICS4 != *:* ]] && valid_ip "$METRICS4"; } || die 'Некорректный IPv4 мониторинга'
+    [[ -z $SPEED_IMAGE || $SPEED_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Повреждён digest Speedtest'
+    SPEED_REMOTE=0
+    if (( MONITOR_SPEED )) && [[ $METRICS4 != - ]]; then SPEED_REMOTE=1; fi
+}
+apply_monitoring() {
+    local dir=/opt/remnanode-speedtest image
+    if (( MONITOR_NODE )); then
+        install_node_exporter 1.8.2
+    else
+        disable_node_exporter
+    fi
+    if (( MONITOR_SPEED )); then
+        if [[ -z $SPEED_IMAGE ]] && running remnanode-speedtest; then
+            image=$(docker_local inspect -f '{{.Config.Image}}' remnanode-speedtest)
+            if [[ $image =~ ^kutovoys/speedtest-exporter@(sha256:[0-9a-f]{64})$ ]]; then SPEED_IMAGE=${BASH_REMATCH[1]}; fi
+        fi
+        if [[ -z $SPEED_IMAGE ]]; then
+            docker_local pull kutovoys/speedtest-exporter:latest
+            SPEED_IMAGE=$(docker_local image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' kutovoys/speedtest-exporter:latest |
+                sed -nE 's#^(docker.io/)?kutovoys/speedtest-exporter@(sha256:[a-f0-9]{64})$#\2#p')
+            [[ $SPEED_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Не удалось закрепить digest Speedtest'
+        fi
+        install_speedtest "$SPEED_IMAGE" 32983 60
+    else
+        disable_speedtest "$dir"
+    fi
+}
+disable_node_exporter() {
+    if [[ -f /etc/systemd/system/remnanode-node-exporter.service ]]; then
+        capture_node_exporter
+        systemctl disable --now remnanode-node-exporter
+    fi
+}
+disable_speedtest() {
+    local dir=$1
+    if [[ -f $dir/compose.yaml ]] && running remnanode-speedtest; then
+        grep -Fxq 'name: remnanode-standalone-speedtest' "$dir/compose.yaml" || die 'Обнаружен чужой Compose Speedtest'
+        SPEED_WAS_RUNNING=1
+        AFTER_RESTORE+=(restore_speedtest)
+        compose "$dir" stop
+    fi
+}
+configure_monitoring() {
+    [[ -f $PROFILE || -f $LEGACY_PROFILE ]] || die 'Сначала установите ноду и настройте Firewall'
+    INSTALLER_VERSION=$(installer_version)
+    collect_monitoring monitoring
+    collect_firewall '' saved
+    confirm 'Применить план мониторинга?' || return 0
+    start_transaction
+    PREVIOUS_API_PORT=$API_PORT
+    apply_firewall 1
+    if (( MONITOR_SPEED )); then ensure_docker; fi
+    verify_live_guard || die 'Эффективные правила guard не подтверждены'
+    apply_monitoring
+    write_firewall_profile
+    commit_transaction
+}
 configure_node() {
     local action=$1 version old_port port key old_version before_owner pinned candidate image_id running_pid
-    local needs_firewall=1 bbr=0 swap=0 ban=0 monitor=0 speed=0 monitor_version='' speed_image='' speed_ids='' speed_interval=''
     old_port=$(node_value NODE_PORT)
     old_version=$(node_value NODE_VERSION)
     [[ ! -L $NODE && ! -L $NODE/node.env && ! -L $NODE/compose.yaml ]] || die 'Обнаружена символическая ссылка в конфигурации ноды'
@@ -51,9 +135,9 @@ configure_node() {
     fi
     if [[ $action == update && -z $old_version ]]; then die 'Обновлять нечего. Используйте установку.'; fi
     [[ -z $old_port ]] || valid_port "$old_port" || die 'Сохранённый порт API некорректен'
-    version=$(ask 'Версия образа Remnanode' "${old_version:-3.0.0}")
+    version=$(ask 'Версия образа Remnanode' "${old_version:-$(installer_version)}")
     port=$(ask 'Порт API Remnanode' "${old_port:-2222}")
-    valid_tag "$version" && valid_port "$port" || die 'Некорректная версия образа или порт'
+    valid_node_tag "$version" && valid_port "$port" || die 'Некорректная версия образа или порт'
     [[ ! $port =~ ^(22|80|443|9100|9200|9443)$ ]] || die 'Порт API совпадает со служебным портом'
     before_owner=$(docker_local inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' remnanode 2>/dev/null || :)
     if listening "$port"; then
@@ -61,59 +145,34 @@ configure_node() {
         [[ $before_owner == "$NODE" && $port == "$old_port" ]] && owned_listener "$port" "$running_pid" ||
             die "TCP/$port занят другим процессом или владелец не подтверждён"
     fi
-    if [[ $action == update && $port == "$old_port" && $(profile_value API_PORT) == "$port" ]] &&
-        verify_live_guard && verify_live_ufw &&
-        ufw status | grep -Fx 'Status: active' >/dev/null; then
-        needs_firewall=0
+    INSTALLER_VERSION=$version
+    if [[ -n $old_version && -f $PROFILE ]]; then
+        collect_monitoring saved
+        collect_firewall "$port" saved
+    else
+        collect_monitoring "$action"
+        collect_firewall "$port"
     fi
-    if (( needs_firewall )); then collect_firewall "$port"; fi
-    if [[ $action == install ]]; then
-        if default_yes 'Включить BBR/FQ при поддержке ядром?'; then bbr=1
-        elif [[ -f /etc/sysctl.d/90-remnanode-standalone.conf ]] && confirm 'Удалить собственный профиль BBR/FQ?'; then bbr=2
-        fi
-        if confirm 'Создать swap 2 ГБ, если его нет?'; then swap=1; fi
-        if confirm 'Настроить Fail2Ban для sshd?'; then ban=1; fi
-        if confirm 'Установить Node Exporter?'; then
-            monitor=1
-            monitor_version=$(ask 'Версия Node Exporter' '1.8.2')
-            valid_tag "$monitor_version" || die 'Некорректная версия экспортера'
-        fi
-        if confirm 'Установить Speedtest Exporter?'; then
-            speed=1
-            speed_image=$(ask 'Digest образа kutovoys/speedtest-exporter (sha256:…)' '')
-            [[ $speed_image =~ ^sha256:[a-f0-9]{64}$ ]] || die 'Для Speedtest нужен закреплённый digest'
-            speed_ids=$(ask 'ID серверов через запятую' '32983')
-            speed_interval=$(ask 'Интервал в минутах' '60')
-            [[ $speed_ids =~ ^[0-9]+(,[0-9]+)*$ && $speed_interval =~ ^[1-9][0-9]{0,5}$ ]] || die 'Некорректные параметры Speedtest'
-            SPEED_REMOTE=0
-            if confirm 'Разрешить доверенным IP мониторинга удалённый доступ к Speedtest?'; then
-                [[ ${METRICS4:--} != - || ${METRICS6:--} != - ]] ||
-                    die 'Для удалённого опроса укажите доверенный IP мониторинга'
-                SPEED_REMOTE=1
-            fi
-        fi
-    fi
-    log "План: Remnanode $version, API $port, Firewall=$needs_firewall BBR=$bbr swap=$swap Fail2Ban=$ban Node Exporter=$monitor Speedtest=$speed"
-    confirm 'Применить план и обновить принадлежащую установщику конфигурацию?' || return 0
-    protect_node_configuration
+    log "План: Remnanode $version; BBR/FQ — автоматически при поддержке; swap — $(swap_plan); Fail2Ban для SSH — включён"
+    inspect_node_configuration
     key=$(saved_node_key)
     if (( LEGACY_NODE )); then
         key=$(docker_local inspect -f '{{range .Config.Env}}{{println .}}{{end}}' remnanode | sed -n 's/^SECRET_KEY=//p')
     fi
-    if [[ -z $key ]] || confirm 'Заменить существующий SECRET_KEY?'; then key=$(secret SECRET_KEY); fi
+    if [[ -z $key ]]; then key=$(secret SECRET_KEY); fi
     [[ -n $key && $key != *[[:cntrl:]]* && $key != *"'"* && $key != *'\'* ]] ||
         die 'SECRET_KEY должен быть непустым и содержать только однострочные данные без кавычки и обратной косой черты'
+    confirm 'Применить план установки или обновления?' || return 0
     start_transaction
     PREVIOUS_API_PORT=${old_port:-$port}
     PREVIOUS_PANEL4=$(profile_value PANEL4)
-    PREVIOUS_PANEL6=$(profile_value PANEL6)
+    PREVIOUS_PANEL6=-
     [[ -z $PREVIOUS_PANEL4 || $PREVIOUS_PANEL4 == - ]] || valid_ip "$PREVIOUS_PANEL4" || die 'Повреждён исходный профиль IPv4'
-    [[ -z $PREVIOUS_PANEL6 || $PREVIOUS_PANEL6 == - ]] || valid_ip "$PREVIOUS_PANEL6" || die 'Повреждён исходный профиль IPv6'
     if running remnanode-speedtest &&
         [[ $(docker_local inspect -f '{{.HostConfig.NetworkMode}}' remnanode-speedtest) != host ]]; then
         die 'Остановите старую bridge-версию Speedtest перед обновлением firewall'
     fi
-    if (( needs_firewall )); then apply_firewall "$ban"; fi
+    apply_firewall 1
     ensure_docker
     verify_live_guard || die 'После запуска Docker эффективные правила guard не подтверждены'
     NODE_RESTORE=none
@@ -155,16 +214,12 @@ EOF
         compose "$NODE" up -d --pull never
     fi
     wait_node "$port" "$image_id" || die 'Контейнер Remnanode или слушатель API не готов'
-    if (( needs_firewall )) && [[ $PREVIOUS_API_PORT != "$port" ]]; then
-        log "Порты $PREVIOUS_API_PORT и $port временно ограничены адресами панели."
-        confirm "Подтвердите доступ панели на TCP/$port. Закрыть старый порт?" || die 'Доступ панели не подтверждён'
-        finalize_api_firewall
-    fi
+    if [[ $PREVIOUS_API_PORT != "$port" ]]; then finalize_api_firewall; fi
     configure_node_logrotate
-    if (( bbr == 1 )); then enable_bbr; elif (( bbr == 2 )); then disable_bbr; fi
-    if (( swap )); then enable_swap; fi
-    if (( monitor )); then install_node_exporter "$monitor_version"; fi
-    if (( speed )); then install_speedtest "$speed_image" "$speed_ids" "$speed_interval"; fi
+    enable_bbr
+    if [[ $(swap_plan) == 'создать 2 ГиБ' ]]; then enable_swap; fi
+    apply_monitoring
+    write_firewall_profile
     commit_transaction
 }
 prepare_node_log_directory() { install -d -m 0750 /var/log/remnanode; }
@@ -235,7 +290,7 @@ restore_node() {
 
 enable_bbr() {
     local path
-    for path in /usr/lib/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /run/sysctl.d/*.conf /etc/sysctl.d/*.conf /etc/sysctl.conf; do
+    for path in /usr/local/lib/sysctl.d/*.conf /run/sysctl.d/*.conf /etc/sysctl.d/*.conf /etc/sysctl.conf; do
         [[ -f $path && $path != /etc/sysctl.d/90-remnanode-standalone.conf ]] || continue
         if grep -Eq '^[[:space:]]*-?(net[./]core[./]default_qdisc|net[./]ipv4[./]tcp_congestion_control)[[:space:]]*=' "$path"; then
             log "BBR/FQ: настройка сохранена без изменений, конфликт в $path"
@@ -243,10 +298,10 @@ enable_bbr() {
         fi
     done
     if ! modprobe tcp_bbr 2>/dev/null && ! sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr; then
-        log 'BBR недоступен на этом ядре'; return 0
+        log 'Предупреждение: BBR недоступен на этом ядре'; return 0
     fi
     if ! modprobe sch_fq 2>/dev/null && ! grep -q '^CONFIG_NET_SCH_FQ=y$' "/boot/config-$(uname -r)" 2>/dev/null; then
-        log 'FQ не подтверждён на этом ядре'; return 0
+        log 'Предупреждение: FQ не подтверждён на этом ядре'; return 0
     fi
     OLD_QDISC=$(sysctl -n net.core.default_qdisc)
     OLD_CC=$(sysctl -n net.ipv4.tcp_congestion_control)
@@ -255,32 +310,53 @@ enable_bbr() {
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
-    sysctl -p /etc/sysctl.d/90-remnanode-standalone.conf
-    [[ $(sysctl -n net.core.default_qdisc) == fq && $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] ||
-        die 'BBR/FQ не подтверждены'
-}
-disable_bbr() {
-    local path=/etc/sysctl.d/90-remnanode-standalone.conf
-    backup "$path"
-    rm -- "$path"
-    log 'Профиль BBR/FQ удалён. Системные параметры вернутся к системному профилю при следующей загрузке.'
+    if ! sysctl -p /etc/sysctl.d/90-remnanode-standalone.conf; then
+        log 'Предупреждение: ядро не приняло профиль BBR/FQ'
+        return 0
+    fi
+    if [[ $(sysctl -n net.core.default_qdisc) == fq && $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]]; then
+        log 'BBR/FQ: эффективные настройки подтверждены'
+    else
+        log 'Предупреждение: эффективные настройки BBR/FQ не подтверждены'
+    fi
 }
 restore_bbr() {
     sysctl -w "net.core.default_qdisc=$OLD_QDISC" "net.ipv4.tcp_congestion_control=$OLD_CC"
 }
+memory_kib() { awk '/^MemTotal:/ {print $2}' /proc/meminfo; }
+free_root_kib() { df -Pk / | awk 'END {print $4}'; }
+swap_configured() {
+    [[ -n $(swapon --noheadings --show=NAME) ]] ||
+        grep -Eq '^[[:space:]]*[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab ||
+        [[ -n $(systemctl list-unit-files --type=swap --no-legend 2>/dev/null || :) ]]
+}
+swap_plan() {
+    local memory free
+    memory=$(memory_kib)
+    free=$(free_root_kib)
+    if [[ ! $memory =~ ^[0-9]+$ || ! $free =~ ^[0-9]+$ ]]; then
+        printf 'пропустить (RAM или диск не определены)\n'
+    elif (( memory >= 2097152 )); then
+        printf 'пропустить (RAM не меньше 2 ГиБ)\n'
+    elif swap_configured || [[ -e /swap-remnanode-standalone || -L /swap-remnanode-standalone ]]; then
+        printf 'пропустить (swap существует или настроен)\n'
+    elif (( free < 2621440 )); then
+        printf 'пропустить (недостаточно места с резервом 512 МиБ)\n'
+    else
+        printf 'создать 2 ГиБ\n'
+    fi
+}
 enable_swap() {
     local file=/swap-remnanode-standalone
-    if [[ -n $(swapon --noheadings --show=NAME) ]] ||
-        grep -Eq '^[[:space:]]*[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab; then
-        log 'Swap уже существует или настроен'; return 0
-    fi
-    [[ ! -e $file && ! -L $file ]] || die "Уже существует $file"
-    [[ $(df -Pk / | awk 'END {print $4}') -gt 2621440 ]] || die 'Недостаточно места для swap 2 ГБ'
+    [[ $(swap_plan) == 'создать 2 ГиБ' ]] || return 0
     ROLLBACK+=(undo_swap)
-    install -m 0600 /dev/null "$file"
-    dd if=/dev/zero of="$file" bs=1M count=2048 status=none
-    mkswap "$file" >/dev/null
-    swapon "$file"
+    if ! { install -m 0600 /dev/null "$file" &&
+        dd if=/dev/zero of="$file" bs=1M count=2048 status=none &&
+        mkswap "$file" >/dev/null && swapon "$file"; }; then
+        undo_swap
+        log 'Предупреждение: swap не удалось создать на этом VPS. Установка продолжится.'
+        return 0
+    fi
     { cat /etc/fstab; printf '\n%s none swap sw 0 0\n' "$file"; } > "$TX/fstab.new"
     write_file /etc/fstab 0644 < "$TX/fstab.new"
 }
@@ -289,22 +365,47 @@ undo_swap() {
     if swapon --noheadings --show=NAME | grep -Fx "$file" >/dev/null; then swapoff "$file" || return 1; fi
     rm -f -- "$file"
 }
-enable_fail2ban() {
-    ensure_packages fail2ban python3-systemd
-    if [[ ! -v NETWORK_BACKED[/etc/fail2ban/jail.d/remnanode-standalone.local] ]]; then AFTER_RESTORE+=(restore_fail2ban); fi
-    write_file /etc/fail2ban/jail.d/remnanode-standalone.local 0644 <<EOF
+render_fail2ban() {
+    cat <<EOF
+# Managed by Remnanode Standalone Installer
 [sshd]
 enabled = true
 backend = systemd
-port = ${SSH_PORT:-$(profile_value SSH_PORT)}
+maxretry = 5
+findtime = 10m
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 24h
+port = $SSH_PORT
 EOF
+}
+fail2ban_ready() {
+    cmp -s <(render_fail2ban) /etc/fail2ban/jail.d/remnanode-sshd.local &&
+        systemctl is-enabled --quiet fail2ban && fail2ban-client status sshd >/dev/null 2>&1
+}
+enable_fail2ban() {
+    local jail=/etc/fail2ban/jail.d/remnanode-sshd.local old=/etc/fail2ban/jail.d/remnanode-standalone.local
+    if [[ -e $jail ]] && ! grep -Fxq '# Managed by Remnanode Standalone Installer' "$jail"; then
+        die 'Существует пользовательский remnanode-sshd.local. Файл сохранён без изменений.'
+    fi
+    if [[ -f $old ]] && [[ $(wc -l < "$old") -eq 4 ]] &&
+        grep -Fxq '[sshd]' "$old" && grep -Fxq 'enabled = true' "$old" &&
+        grep -Fxq 'backend = systemd' "$old" && grep -Eq '^port = [0-9]+$' "$old"; then
+        backup "$old"
+        rm -- "$old"
+    fi
+    write_file "$jail" 0644 < <(render_fail2ban)
     fail2ban-client -t
     systemctl enable --now fail2ban
     fail2ban-client reload
     fail2ban-client status sshd >/dev/null
-    fail2ban-client set sshd addignoreip "$SSH_SOURCE" >/dev/null
 }
-restore_fail2ban() { fail2ban-client reload; }
+capture_node_exporter() {
+    EXPORTER_PREVIOUS=0 EXPORTER_ENABLED=0
+    if systemctl is-active --quiet remnanode-node-exporter; then EXPORTER_PREVIOUS=1; fi
+    if systemctl is-enabled --quiet remnanode-node-exporter; then EXPORTER_ENABLED=1; fi
+    AFTER_RESTORE+=(restore_node_exporter)
+}
 install_node_exporter() {
     local version=$1 archive checksum
     ensure_packages curl ca-certificates
@@ -318,9 +419,7 @@ install_node_exporter() {
     tar -xOzf "$TX/$archive.tar.gz" "$archive/node_exporter" > "$TX/node_exporter"
     rm -f -- "$TX/$archive.tar.gz"
     if ! id remnanode-exporter >/dev/null 2>&1; then useradd --system --no-create-home --shell /usr/sbin/nologin remnanode-exporter; fi
-    EXPORTER_PREVIOUS=0
-    if systemctl is-active --quiet remnanode-node-exporter; then EXPORTER_PREVIOUS=1; fi
-    AFTER_RESTORE+=(restore_node_exporter)
+    capture_node_exporter
     write_file /usr/local/lib/remnanode-standalone/node_exporter 0755 < "$TX/node_exporter"
     local bind=127.0.0.1
     if [[ ${METRICS4:--} != - || ${METRICS6:--} != - ]]; then bind=''; fi
@@ -347,6 +446,7 @@ EOF
 }
 restore_node_exporter() {
     systemctl daemon-reload
+    if (( EXPORTER_ENABLED )); then systemctl enable remnanode-node-exporter; else systemctl disable remnanode-node-exporter 2>/dev/null || :; fi
     if (( EXPORTER_PREVIOUS )); then systemctl restart remnanode-node-exporter; else
         systemctl stop remnanode-node-exporter 2>/dev/null || :
         rm -f -- /etc/systemd/system/multi-user.target.wants/remnanode-node-exporter.service
@@ -360,6 +460,8 @@ install_speedtest() {
         grep -Fxq 'name: remnanode-standalone-speedtest' "$dir/compose.yaml" || die 'Обнаружен чужой Compose Speedtest'
     fi
     if [[ ! -f $dir/compose.yaml ]] && docker_local inspect remnanode-speedtest >/dev/null 2>&1; then die 'Обнаружен чужой контейнер Speedtest'; fi
+    SPEED_WAS_RUNNING=0
+    if running remnanode-speedtest; then SPEED_WAS_RUNNING=1; fi
     ROLLBACK+=(remove_new_speedtest)
     AFTER_RESTORE+=(restore_speedtest)
     write_file "$dir/compose.yaml" 0644 <<EOF
@@ -394,5 +496,7 @@ remove_new_speedtest() {
     fi
 }
 restore_speedtest() {
-    if [[ -f /opt/remnanode-speedtest/compose.yaml ]]; then compose /opt/remnanode-speedtest up -d; fi
+    if [[ -f /opt/remnanode-speedtest/compose.yaml ]]; then
+        if (( SPEED_WAS_RUNNING )); then compose /opt/remnanode-speedtest up -d; else compose /opt/remnanode-speedtest stop; fi
+    fi
 }

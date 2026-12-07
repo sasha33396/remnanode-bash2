@@ -24,6 +24,16 @@ secret() {
 }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 valid_tag() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9_.-]+)?$ ]]; }
+valid_node_tag() { [[ $1 == latest ]] || valid_tag "$1"; }
+ask_flag() {
+    local answer
+    answer=$(ask "$1 (y/n)" "$2") || return 1
+    case "${answer,,}" in
+        y|yes|1) printf '1\n' ;;
+        n|no|0) printf '0\n' ;;
+        *) die 'Введите y или n' ;;
+    esac
+}
 valid_secret() { [[ $1 =~ ^[A-Za-z0-9_./+=:@-]+$ ]]; }
 listening() { [[ -n $(ss -H -ltn "sport = :$1") ]]; }
 running() { [[ $(docker_local inspect -f '{{.State.Running}}' "$1" 2>/dev/null) == true ]]; }

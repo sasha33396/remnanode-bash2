@@ -102,11 +102,6 @@ configure_sni() {
         [[ -f $chain && -f $key ]] || die 'Укажите два локальных PEM-файла'
         log 'Импортированная PEM-пара требует внешнего продления.'
     fi
-    if confirm 'Запустить публичный HTTP на TCP/80?'; then
-        [[ $(profile_value HTTP) == 1 ]] && ufw status | grep -Fx 'Status: active' >/dev/null ||
-            die 'Сначала разрешите HTTP через меню Firewall'
-        http=1
-    fi
     SNI_PREVIOUS=''
     [[ ! -L $SNI && ! -L $SNI/active ]] || die 'Обнаружена символическая ссылка в конфигурации SNI'
     if [[ -f $SNI/active ]]; then
@@ -120,8 +115,13 @@ configure_sni() {
     if listening 9443; then
         [[ -n $SNI_PREVIOUS ]] && running remnanode-sni || die 'TCP/9443 занят'
     fi
-    if (( http )) && listening 80; then
-        [[ -n $SNI_PREVIOUS && -s $SNI_PREVIOUS/http.caddy ]] && running remnanode-sni || die 'TCP/80 занят'
+    if [[ $(profile_value HTTP) == 1 ]] && ufw status | grep -Fx 'Status: active' >/dev/null; then
+        if ! listening 80 || { [[ -n $SNI_PREVIOUS && -s $SNI_PREVIOUS/http.caddy ]] &&
+            owned_listener 80 "$(docker_local inspect -f '{{.State.Pid}}' remnanode-sni 2>/dev/null || :)"; }; then
+            http=1
+        else
+            log 'TCP/80 уже обслуживается другим процессом. Настройка SNI продолжится без замены HTTP-службы.'
+        fi
     fi
     log "План SNI: $domain, режим $mode, 127.0.0.1:9443, HTTP=$http. Подготовить сборку и проверить TLS."
     if [[ -n $token_var ]]; then log 'После определения зоны проверка DNS API создаст и удалит временную TXT-запись.'; fi

@@ -13,6 +13,7 @@ STATE="$scratch/state"
 valid_port 2222 && valid_port 65535 || fail 'valid port'
 if valid_port 080 || valid_port 65536 || valid_port -1; then fail 'invalid port'; fi
 valid_domain node.example.com && valid_tag 3.0.0 || fail 'valid parameters'
+valid_node_tag latest && valid_node_tag 3.4.6 || fail 'Remnanode tags'
 if valid_domain 'example.com;quit' || valid_tag latest; then fail 'invalid parameters'; fi
 
 file="$scratch/config"

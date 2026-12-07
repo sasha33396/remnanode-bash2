@@ -4,7 +4,8 @@
 GUARD=/etc/remnanode-standalone/guard.nft
 GUARD_UNIT=remnanode-smtp-guard.service
 GUARD_TABLE=remnanode_standalone
-PROFILE=/etc/remnanode-standalone/firewall.env
+PROFILE=/etc/remnanode-installer/config.env
+LEGACY_PROFILE=/etc/remnanode-standalone/firewall.env
 HISTORICAL_NETS='178.162.203.0/24, 45.159.79.0/24, 85.17.155.0/24, 185.221.222.0/24, 89.150.57.0/24, 46.165.199.0/24, 178.162.202.0/24, 85.17.70.0/24, 64.62.203.0/24'
 GUARD_CHECKSUM=/etc/remnanode-standalone/guard.sha256
 UFW_CHECKSUM=/etc/remnanode-standalone/ufw.sha256
@@ -81,22 +82,31 @@ verify_live_ufw() {
 }
 
 profile_value() {
-    [[ ! -f $PROFILE ]] || sed -n "s/^$1=//p" "$PROFILE"
+    local file=$PROFILE
+    [[ -f $file ]] || file=$LEGACY_PROFILE
+    [[ ! -f $file ]] || sed -n "s/^$1=//p" "$file"
 }
 valid_ip() {
     python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1]); assert "%" not in sys.argv[1]' "$1" 2>/dev/null
 }
 collect_firewall() {
-    local wanted_port=${1:-} previous ssh_connection_port='' remote_client='' server_ip='' answer d
+    local wanted_port=${1:-} mode=${2:-interactive} previous ssh_connection_port='' remote_client='' default_ssh
     previous=$(profile_value API_PORT)
     SSH_INITIAL=''
     if SSH_INITIAL=$(ssh_identity); then
-        read -r remote_client _ server_ip ssh_connection_port <<< "$SSH_INITIAL"
+        read -r remote_client _ _ ssh_connection_port <<< "$SSH_INITIAL"
+        [[ $remote_client != *:* || $remote_client == ::ffff:* ]] ||
+            die 'Для применения IPv4-политики SSH используйте SSH по IPv4 или консоль VPS.'
     elif ! local_console; then
         die 'SSH-контекст не подтверждён. Используйте консоль VPS либо передайте SSH_CONNECTION из непосредственного SSH-сеанса.'
     fi
-    SSH_PORT=$(ask 'Фактический порт SSH' "${ssh_connection_port:-$(profile_value SSH_PORT)}")
-    SSH_SOURCE=$(ask 'Доверенный IP администратора' "${remote_client:-$(profile_value SSH_SOURCE)}")
+    default_ssh=${ssh_connection_port:-$(profile_value SSH_PORT)}
+    if [[ -z $default_ssh ]]; then
+        default_ssh=$(ss -H -ltnp | awk '/\("(sshd|sshd-session)"/ {sub(/^.*:/, "", $4); print $4}' | sort -u)
+        if ! valid_port "$default_ssh"; then default_ssh=22; fi
+    fi
+    SSH_PORT=$default_ssh
+    if [[ $mode == interactive ]]; then SSH_PORT=$(ask 'Фактический порт SSH' "$default_ssh"); fi
     if [[ -z $wanted_port ]] && running remnanode; then
         wanted_port=$(docker_local inspect -f '{{range .Config.Env}}{{println .}}{{end}}' remnanode | sed -n 's/^NODE_PORT=//p')
         valid_port "$wanted_port" || die 'Не удалось определить порт запущенного Remnanode'
@@ -106,51 +116,27 @@ collect_firewall() {
         valid_port "$wanted_port" || die 'Не удалось прочитать порт установленной ноды'
     fi
     API_PORT=${wanted_port:-$(ask 'Порт API Remnanode' "${previous:-2222}")}
-    PANEL4=$(ask 'IPv4 панели, либо -' "$(profile_value PANEL4 | sed 's/^$/-/')")
-    PANEL6=$(ask 'IPv6 панели, либо -' "$(profile_value PANEL6 | sed 's/^$/-/')")
-    METRICS4=$(ask 'IPv4 мониторинга, либо -' "$(profile_value METRICS4 | sed 's/^$/-/')")
-    METRICS6=$(ask 'IPv6 мониторинга, либо -' "$(profile_value METRICS6 | sed 's/^$/-/')")
-    PANEL4=${PANEL4:-'-'} PANEL6=${PANEL6:-'-'} METRICS4=${METRICS4:-'-'} METRICS6=${METRICS6:-'-'}
+    PANEL4=$(profile_value PANEL4)
+    UDP=$(profile_value UDP)
+    if [[ $mode == interactive ]]; then
+        PANEL4=$(ask 'IPv4 панели Remnawave' "${PANEL4:--}")
+        UDP=$(ask_flag 'Открыть UDP 443 для Hysteria2?' "${UDP:-0}")
+    fi
+    PANEL6=- METRICS6=- HTTP=1 DENYLIST=0 SMTP=1
+    UDP=${UDP:-0}
     valid_port "$SSH_PORT" && valid_port "$API_PORT" || die 'Некорректный порт SSH или API'
     [[ $API_PORT != "$SSH_PORT" && ! $API_PORT =~ ^(80|443|9100|9200|9443)$ ]] ||
         die 'Порт API совпадает со служебным портом'
     [[ ! $SSH_PORT =~ ^(80|443|9100|9200|9443)$ ]] || die 'Порт SSH совпадает со служебным портом'
-    valid_ip "$SSH_SOURCE" || die 'Укажите один IPv4 или IPv6 администратора'
     if [[ -n $ssh_connection_port ]]; then
-        [[ $SSH_PORT == "$ssh_connection_port" && $SSH_SOURCE == "$remote_client" ]] ||
-            die 'SSH-порт и IP должны совпасть с текущим подключением'
+        [[ $SSH_PORT == "$ssh_connection_port" ]] || die 'SSH-порт должен совпасть с текущим подключением'
     fi
     ssh_listener "$SSH_PORT" || die 'Нет подтверждённого слушателя SSH на указанном порту'
-    SPEED_REMOTE=$(profile_value SPEED_REMOTE)
-    SPEED_REMOTE=${SPEED_REMOTE:-0}
-    [[ $PANEL4 != - || $PANEL6 != - ]] || die 'Требуется IP панели'
-    for d in "$PANEL4" "$METRICS4"; do
-        [[ $d == - ]] || { valid_ip "$d" && [[ $d != *:* ]]; } || die 'Некорректный IPv4'
-    done
-    for d in "$PANEL6" "$METRICS6"; do
-        [[ $d == - ]] || { valid_ip "$d" && [[ $d == *:* ]]; } || die 'Некорректный IPv6'
-    done
-    HTTP=0 UDP=0 DENYLIST=0 SMTP=1
-    answer=$(ask 'Открыть HTTP 80 (0/1)' "$(profile_value HTTP)")
-    [[ ${answer:-0} =~ ^[01]$ ]] || die 'Ожидается 0 или 1'
-    HTTP=${answer:-0}
-    answer=$(ask 'Открыть UDP 443 (0/1)' "$(profile_value UDP)")
-    [[ ${answer:-0} =~ ^[01]$ ]] || die 'Ожидается 0 или 1'
-    UDP=${answer:-0}
-    answer=$(ask 'Включить исторический IPv4 denylist (0/1)' "$(profile_value DENYLIST)")
-    [[ ${answer:-0} =~ ^[01]$ ]] || die 'Ожидается 0 или 1'
-    DENYLIST=${answer:-0}
-    answer=$(ask 'Запретить исходящий TCP/25 (0/1)' "$({ profile_value SMTP; } | sed 's/^$/1/')")
-    [[ ${answer:-1} =~ ^[01]$ ]] || die 'Ожидается 0 или 1'
-    SMTP=${answer:-1}
-    if (( DENYLIST )); then
-        python3 -c 'import ipaddress,sys; assert not any(ipaddress.ip_address(ip) in ipaddress.ip_network(net) for ip in sys.argv[2:] if ip != "-" for net in sys.argv[1].split(", "))' \
-            "$HISTORICAL_NETS" "$SSH_SOURCE" "$PANEL4" "$METRICS4" "${server_ip:--}" ||
-            die 'Denylist пересекается с доверенными адресами'
-    fi
-    log "Firewall: SSH $SSH_SOURCE:$SSH_PORT, API $API_PORT от $PANEL4 / $PANEL6"
-    log "Метрики от $METRICS4 / $METRICS6. HTTP=$HTTP UDP443=$UDP TCP/25 guard=$SMTP denylist=$DENYLIST"
-    log 'SNI 9443 доступен только на loopback. Существующие правила сохраняются.'
+    [[ $PANEL4 != *:* ]] && valid_ip "$PANEL4" || die 'Требуется IPv4 панели'
+    [[ $UDP =~ ^[01]$ ]] || die 'Некорректная настройка UDP 443'
+    log "Firewall: SSH $SSH_PORT от любых IPv4; API $API_PORT от $PANEL4; TCP 80/443 публичны; UDP 443=$UDP"
+    log "Метрики: IPv4=${METRICS4:--} (— означает локально); Node Exporter=${MONITOR_NODE:-0}; Speedtest=${MONITOR_SPEED:-0}"
+    log 'TCP/9443 только на loopback, SMTP Guard включён, исторический denylist отключён.'
 }
 
 docker_backend() {
@@ -191,6 +177,7 @@ EOF
         printf '    ip saddr { %s } counter drop\n' "$HISTORICAL_NETS"
     fi
     printf '    tcp dport 9443 counter drop\n'
+    if [[ -n ${SSH_PORT:-} ]]; then printf '    meta nfproto ipv6 tcp dport %s counter drop\n' "$SSH_PORT"; fi
     for family in 4 6; do
         if [[ $family == 4 ]]; then ip=ip; panel=$PANEL4; metrics=$METRICS4; old_panel=${PREVIOUS_PANEL4:-$PANEL4}
         else ip=ip6; panel=$PANEL6; metrics=$METRICS6; old_panel=${PREVIOUS_PANEL6:-$PANEL6}; fi
@@ -203,7 +190,7 @@ EOF
             printf 'counter drop\n'
         fi
         printf '    meta nfproto ipv%s tcp dport 9100 ' "$family"
-        [[ $metrics == - ]] || printf '%s saddr != %s ' "$ip" "$metrics"
+        if [[ ${MONITOR_NODE:-1} == 1 && $metrics != - ]]; then printf '%s saddr != %s ' "$ip" "$metrics"; fi
         printf 'counter drop\n'
         printf '    meta nfproto ipv%s tcp dport 9200 ' "$family"
         if [[ ${SPEED_REMOTE:-0} == 1 && $metrics != - ]]; then printf '%s saddr != %s ' "$ip" "$metrics"; fi
@@ -231,9 +218,11 @@ foreign_firewall_rules() {
 apply_firewall() {
     local ban=${1:-0} active=0 preset=0 foreign checksum
     ensure_packages ufw nftables
+    if (( ban )); then ensure_packages fail2ban python3-systemd; fi
     docker_backend
     firewall_lock
     foreign=$(foreign_firewall_rules | sort)
+    FOREIGN_UFW=$foreign
     if [[ -n $foreign ]]; then
         printf 'Проверьте сторонние правила UFW:\n%s\n' "$foreign"
         verify_foreign_ufw "$foreign" || die 'Сторонние правила могут перекрыть управляемые порты. Согласуйте их через консоль.'
@@ -248,7 +237,7 @@ apply_firewall() {
         *) die 'Включите поддержку IPv6 в UFW через консоль перед применением схемы' ;;
     esac
     render_guard > "$TX/candidate.nft"
-    if (( active && ! ban )) && cmp -s "$TX/candidate.nft" "$GUARD" &&
+    if (( active )) && { (( ! ban )) || fail2ban_ready; } && cmp -s "$TX/candidate.nft" "$GUARD" &&
         cmp -s <(render_firewall_profile) "$PROFILE" && verify_live_guard && verify_live_ufw; then
         firewall_unlock
         log 'Firewall уже соответствует проверенной конфигурации'
@@ -293,7 +282,7 @@ EOF
         printf '%s\n' "$SSH_INITIAL" > "$TX/ssh.identity"
         set_firewall_state "$TX" waiting
         firewall_unlock
-        log 'Из НОВОГО SSH-подключения с того же адреса выполните:'
+        log 'Из НОВОГО SSH-подключения по IPv4 с того же адреса выполните:'
         printf 'sudo --preserve-env=SSH_CONNECTION bash %q ssh-confirm %s\n' "$BASE/node.sh" "${TX##*.}"
         await_firewall_confirmation
         firewall_lock
@@ -308,12 +297,25 @@ verify_foreign_ufw() {
     local line port scoped='^ufw (allow|deny|reject|limit) ([0-9]+)/((tcp)|(udp))$'
     while IFS= read -r line; do
         [[ -n $line ]] || continue
+        line=${line%% comment *}
+        case "$line" in
+            "ufw allow $SSH_PORT/tcp"|"ufw allow 80/tcp"|"ufw allow 443/tcp") continue ;;
+            'ufw allow OpenSSH') if [[ $SSH_PORT == 22 ]]; then continue; fi ;;
+            'ufw allow 443/udp') if (( UDP )); then continue; fi ;;
+        esac
         [[ $line =~ $scoped ]] || return 1
         port=${BASH_REMATCH[2]}
         case "$port" in
             "$SSH_PORT"|"$API_PORT"|"${PREVIOUS_API_PORT:-$API_PORT}"|80|443|9100|9200|9443) return 1 ;;
         esac
     done <<< "$1"
+}
+foreign_allows() {
+    local line
+    while IFS= read -r line; do
+        if [[ ${line%% comment *} == "ufw allow $1" ]]; then return 0; fi
+    done <<< "${FOREIGN_UFW:-}"
+    return 1
 }
 
 mark_firewall_approved() {
@@ -346,10 +348,15 @@ await_firewall_confirmation() {
 
 apply_ufw_rules() {
     local numbers number source port ssh_marker
-    ssh_marker="rns-v2-ssh-$SSH_PORT-$(printf '%s' "$SSH_SOURCE" | sha256sum | cut -c1-12)"
-    ufw insert 1 allow from "$SSH_SOURCE" to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
+    ssh_marker="rns-v2-ssh-$SSH_PORT-ipv4"
+    local foreign_ssh=0
+    if foreign_allows "$SSH_PORT/tcp" || { [[ $SSH_PORT == 22 ]] && foreign_allows OpenSSH; }; then
+        foreign_ssh=1
+    else
+        ufw insert 1 allow from 0.0.0.0/0 to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
+    fi
     ufw --force enable
-    ufw status numbered | grep -F "# $ssh_marker" >/dev/null ||
+    (( foreign_ssh )) || ufw status numbered | grep -F "# $ssh_marker" >/dev/null ||
         die 'Новое управляемое SSH-правило не видно, прежние SSH-правила сохранены'
     numbers=$(ufw status numbered | awk -v keep="# $ssh_marker" '
         /# rns-v2-(api|tcp443|udp443|http|metrics-[0-9]+|deny-|ssh[- ]|ssh$)/ && index($0,keep)==0 {
@@ -358,9 +365,9 @@ apply_ufw_rules() {
     while IFS= read -r number; do
         [[ -z $number ]] || ufw --force delete "$number"
     done <<< "$numbers"
-    ufw allow 443/tcp comment rns-v2-tcp443
-    if (( UDP )); then ufw allow 443/udp comment rns-v2-udp443; fi
-    if (( HTTP )); then ufw allow 80/tcp comment rns-v2-http; fi
+    foreign_allows 443/tcp || ufw allow 443/tcp comment rns-v2-tcp443
+    if (( UDP )); then foreign_allows 443/udp || ufw allow 443/udp comment rns-v2-udp443; fi
+    foreign_allows 80/tcp || ufw allow 80/tcp comment rns-v2-http
     for source in "$PANEL4" "$PANEL6"; do
         [[ $source != - ]] || continue
         ufw allow from "$source" to any port "$API_PORT" proto tcp comment rns-v2-api
@@ -372,7 +379,7 @@ apply_ufw_rules() {
     fi
     for source in "$METRICS4" "$METRICS6"; do
         [[ $source != - ]] || continue
-        ufw allow from "$source" to any port 9100 proto tcp comment rns-v2-metrics-9100
+        if (( MONITOR_NODE )); then ufw allow from "$source" to any port 9100 proto tcp comment rns-v2-metrics-9100; fi
         if (( SPEED_REMOTE )); then ufw allow from "$source" to any port 9200 proto tcp comment rns-v2-metrics-9200; fi
     done
     for port in "$API_PORT" 9100 9200 9443; do
@@ -392,7 +399,8 @@ render_firewall_profile() {
     if [[ $active_port != "$API_PORT" ]]; then pending=$API_PORT; fi
     cat <<EOF
 SSH_PORT=$SSH_PORT
-SSH_SOURCE=$SSH_SOURCE
+SSH_IPV4=any
+NODE_VERSION=${INSTALLER_VERSION:-latest}
 API_PORT=$active_port
 PENDING_API_PORT=$pending
 PANEL4=$PANEL4
@@ -404,6 +412,9 @@ UDP=$UDP
 DENYLIST=$DENYLIST
 SMTP=$SMTP
 SPEED_REMOTE=$SPEED_REMOTE
+NODE_EXPORTER=$MONITOR_NODE
+SPEEDTEST_EXPORTER=$MONITOR_SPEED
+SPEEDTEST_DIGEST=${SPEED_IMAGE:-}
 EOF
 }
 
@@ -436,7 +447,7 @@ snapshot_firewall() {
     FIREWALL_TIMER="remnanode-firewall-rollback-${TX##*.}"
     for path in /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf /etc/default/ufw \
         "$GUARD" "$GUARD_CHECKSUM" "$UFW_CHECKSUM" "$PROFILE" "/etc/systemd/system/$GUARD_UNIT" \
-        /etc/fail2ban/jail.d/remnanode-standalone.local; do
+        /etc/fail2ban/jail.d/remnanode-standalone.local /etc/fail2ban/jail.d/remnanode-sshd.local; do
         [[ ! -L $path && ( ! -e $path || -f $path ) ]] || die "Небезопасный путь firewall: $path"
         if [[ -f $path ]]; then
             mkdir -p "$TX${path%/*}"
@@ -494,7 +505,7 @@ trap 'rm -f -- "\$temp"' EXIT
 { printf 'add table inet %s\ndelete table inet %s\n' '$GUARD_TABLE' '$GUARD_TABLE'; cat '$TX/old.nft'; } > "\$temp"
 nft -f "\$temp" || failed=1
 if [[ '$enabled' == 0 ]]; then systemctl disable --now '$GUARD_UNIT' >/dev/null 2>&1 || :; fi
-for target in '$GUARD' '$GUARD_CHECKSUM' '$UFW_CHECKSUM' '/etc/systemd/system/$GUARD_UNIT' '$PROFILE' /etc/fail2ban/jail.d/remnanode-standalone.local; do
+for target in '$GUARD' '$GUARD_CHECKSUM' '$UFW_CHECKSUM' '/etc/systemd/system/$GUARD_UNIT' '$PROFILE' /etc/fail2ban/jail.d/remnanode-standalone.local /etc/fail2ban/jail.d/remnanode-sshd.local; do
     restore_file "\$target" || failed=1
 done
 if [[ '$jail_active' == 1 ]]; then fail2ban-client reload >/dev/null || failed=1
