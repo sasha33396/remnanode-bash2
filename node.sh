@@ -31,8 +31,8 @@ MENU
 }
 
 main() {
-    local action=${1:-} choice
-    if [[ -z $action ]]; then
+    local action=${1:-install} choice
+    if [[ $action == menu ]]; then
         menu
         read -r -p 'Выбор: ' choice || return 0
         case "$choice" in
@@ -43,7 +43,7 @@ main() {
         esac
     fi
     case "$action" in
-        --help|-h) menu; echo 'bash node.sh [install|update|sni|firewall|monitoring|diagnostics]'; return ;;
+        --help|-h) menu; echo 'bash node.sh [install|menu|update|sni|firewall|monitoring|diagnostics]'; return ;;
         diagnostics) diagnostics; return ;;
         install|update|sni|firewall|monitoring) ;;
         *) die 'Неизвестная команда' ;;
@@ -54,7 +54,8 @@ main() {
     exec 9>/run/lock/remnanode-standalone.lock
     flock -n 9 || die 'Установщик уже запущен'
     case "$action" in
-        install|update) configure_node "$action" ;;
+        install) configure_node install full ;;
+        update) configure_node update ;;
         sni) configure_sni ;;
         monitoring) configure_monitoring ;;
         firewall)

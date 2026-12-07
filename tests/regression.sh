@@ -70,7 +70,7 @@ set +e
     configure_node_logrotate() { :; }
     enable_bbr() { :; }
     swap_plan() { printf 'пропустить\n'; }
-    collect_monitoring() { MONITOR_NODE=0 MONITOR_SPEED=0; }
+    collect_monitoring() { MONITOR_NODE=0 MONITOR_SPEED=0 METRICS4=-; }
     apply_monitoring() { :; }
     write_firewall_profile() { :; }
     listening() { return 1; }

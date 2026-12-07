@@ -114,7 +114,7 @@ configure_monitoring() {
     commit_transaction
 }
 configure_node() {
-    local action=$1 version old_port port key old_version before_owner pinned candidate image_id running_pid
+    local action=$1 scope=${2:-node} version old_port port key old_version before_owner pinned candidate image_id running_pid
     old_port=$(node_value NODE_PORT)
     old_version=$(node_value NODE_VERSION)
     [[ ! -L $NODE && ! -L $NODE/node.env && ! -L $NODE/compose.yaml ]] || die 'Обнаружена символическая ссылка в конфигурации ноды'
@@ -145,16 +145,6 @@ configure_node() {
         [[ $before_owner == "$NODE" && $port == "$old_port" ]] && owned_listener "$port" "$running_pid" ||
             die "TCP/$port занят другим процессом или владелец не подтверждён"
     fi
-    INSTALLER_VERSION=$version
-    if [[ -n $old_version && -f $PROFILE ]]; then
-        collect_monitoring saved
-        collect_firewall "$port" saved
-    else
-        collect_monitoring "$action"
-        collect_firewall "$port"
-    fi
-    log "План: Remnanode $version; BBR/FQ — автоматически при поддержке; swap — $(swap_plan); Fail2Ban для SSH — включён"
-    inspect_node_configuration
     key=$(saved_node_key)
     if (( LEGACY_NODE )); then
         key=$(docker_local inspect -f '{{range .Config.Env}}{{println .}}{{end}}' remnanode | sed -n 's/^SECRET_KEY=//p')
@@ -162,6 +152,18 @@ configure_node() {
     if [[ -z $key ]]; then key=$(secret SECRET_KEY); fi
     [[ -n $key && $key != *[[:cntrl:]]* && $key != *"'"* && $key != *'\'* ]] ||
         die 'SECRET_KEY должен быть непустым и содержать только однострочные данные без кавычки и обратной косой черты'
+    if [[ $scope == full ]]; then collect_sni; fi
+    INSTALLER_VERSION=$version
+    if [[ -n $old_version && -f $PROFILE ]]; then
+        collect_firewall "$port" saved
+        collect_monitoring saved
+    else
+        collect_firewall "$port"
+        collect_monitoring "$action"
+    fi
+    log "Метрики: IPv4=$METRICS4 (— только локально); Node Exporter=$MONITOR_NODE; Speedtest=$MONITOR_SPEED"
+    log "План: Remnanode $version; BBR/FQ — автоматически при поддержке; swap — $(swap_plan); Fail2Ban для SSH — включён"
+    inspect_node_configuration
     confirm 'Применить план установки или обновления?' || return 0
     start_transaction
     PREVIOUS_API_PORT=${old_port:-$port}
@@ -221,6 +223,10 @@ EOF
     apply_monitoring
     write_firewall_profile
     commit_transaction
+    if [[ $scope == full ]]; then
+        log "Remnanode запущен, локальный API слушает TCP/$port."
+        configure_sni prepared
+    fi
 }
 prepare_node_log_directory() { install -d -m 0750 /var/log/remnanode; }
 configure_node_logrotate() {

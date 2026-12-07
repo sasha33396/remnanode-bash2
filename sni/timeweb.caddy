@@ -1,4 +1,6 @@
 tls {
     dns timeweb {env.TIMEWEB_API_TOKEN}
+    dns_ttl 10m
+    propagation_timeout 10m
     ca https://acme-v02.api.letsencrypt.org/directory
 }
