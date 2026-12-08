@@ -282,3 +282,40 @@ printf 'PASS: backup failure, install → update, idempotence, local Docker, SNI
         fail 'SSH rule failure did not restore the transaction before enabling UFW'
 )
 printf 'PASS: both SSH rules precede UFW enable; failure triggers rollback\n'
+
+(
+    SSH_PORT=22 API_PORT=2222 PANEL4=151.244.243.172 PANEL6=-
+    METRICS4=- METRICS6=- MONITOR_NODE=0 SPEED_REMOTE=0 UDP=1
+    FOREIGN_UFW=$(cat <<'RULES'
+ufw allow 10050/tcp
+ufw allow 22
+ufw allow 3000
+ufw allow 3010
+ufw allow 443
+ufw allow 443/tcp
+ufw allow 50592
+ufw allow 80
+ufw allow 80/tcp
+ufw allow 8443
+ufw allow from 151.244.243.172 to any port 2222 proto tcp
+RULES
+)
+    verify_foreign_ufw "$FOREIGN_UFW" || fail 'compatible existing UFW rules rejected'
+    if verify_foreign_ufw "$FOREIGN_UFW"$'\nufw allow 2222'; then fail 'public API accepted'; fi
+    if verify_foreign_ufw "$FOREIGN_UFW"$'\nufw deny 22/tcp'; then fail 'SSH deny accepted'; fi
+    UDP=0
+    if verify_foreign_ufw "$FOREIGN_UFW"; then fail 'public UDP 443 accepted when disabled'; fi
+    FOREIGN_UFW=$(printf '%s\n' "$FOREIGN_UFW" | grep -Fxv 'ufw allow 443')
+    verify_foreign_ufw "$FOREIGN_UFW" || fail 'compatible TCP-only UFW rules rejected'
+    ufw() {
+        case "$*" in
+            '--force enable') : ;;
+            'status numbered') printf '[ 1] 22 ALLOW IN Anywhere\n[ 2] 22 (v6) ALLOW IN Anywhere (v6)\n' ;;
+            status) printf 'Status: active\n' ;;
+            'deny 2222/tcp comment rns-v2-deny-2222'|'deny 9100/tcp comment rns-v2-deny-9100'|'deny 9200/tcp comment rns-v2-deny-9200'|'deny 9443/tcp comment rns-v2-deny-9443') : ;;
+            *) fail "existing UFW rule would be changed or relabeled: $*" ;;
+        esac
+    }
+    apply_ufw_rules
+)
+printf 'PASS: existing UFW rules preserved; public API and undesired UDP rejected\n'

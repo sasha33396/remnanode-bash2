@@ -235,15 +235,23 @@ EOF
 }
 
 verify_foreign_ufw() {
-    local line port scoped='^ufw (allow|deny|reject|limit) ([0-9]+)/((tcp)|(udp))$'
+    local line port source scoped='^ufw (allow|deny|reject|limit) ([0-9]+)(/(tcp|udp))?$'
     while IFS= read -r line; do
         [[ -n $line ]] || continue
         line=${line%% comment *}
         case "$line" in
-            "ufw allow $SSH_PORT/tcp"|"ufw allow 80/tcp"|"ufw allow 443/tcp") continue ;;
+            "ufw allow $SSH_PORT"|"ufw allow $SSH_PORT/tcp"|"ufw allow 80"|"ufw allow 80/tcp"|"ufw allow 443/tcp") continue ;;
             'ufw allow OpenSSH') if [[ $SSH_PORT == 22 ]]; then continue; fi ;;
-            'ufw allow 443/udp') if (( UDP )); then continue; fi ;;
+            'ufw allow 443'|'ufw allow 443/udp')
+                if (( UDP )); then continue; fi
+                log 'UFW уже разрешает UDP/443. Если Hysteria2 не нужен, сохраните TCP/443 и удалите только общее разрешение 443 или 443/udp.'
+                return 1 ;;
         esac
+        # Reuse an existing exact panel rule, never relabel it as managed.
+        for source in "$PANEL4" "$PANEL6"; do
+            [[ $source != - ]] || continue
+            if [[ $line == "ufw allow from $source to any port $API_PORT proto tcp" ]]; then continue 2; fi
+        done
         [[ $line =~ $scoped ]] || return 1
         port=${BASH_REMATCH[2]}
         case "$port" in
@@ -263,13 +271,16 @@ apply_ufw_rules() {
     local numbers number source port ssh_marker ssh6_marker status
     ssh_marker="rns-v2-ssh-$SSH_PORT-ipv4"
     ssh6_marker="rns-v2-ssh-$SSH_PORT-ipv6"
-    ufw prepend allow from 0.0.0.0/0 to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
-    ufw prepend allow from ::/0 to any port "$SSH_PORT" proto tcp comment "$ssh6_marker"
+    if ! foreign_allows "$SSH_PORT" && ! foreign_allows "$SSH_PORT/tcp" &&
+        ! { [[ $SSH_PORT == 22 ]] && foreign_allows OpenSSH; }; then
+        ufw prepend allow from 0.0.0.0/0 to any port "$SSH_PORT" proto tcp comment "$ssh_marker"
+        ufw prepend allow from ::/0 to any port "$SSH_PORT" proto tcp comment "$ssh6_marker"
+    fi
     ufw --force enable
     status=$(ufw status numbered)
-    if ! awk -v port="$SSH_PORT/tcp" -v openssh="$([[ $SSH_PORT == 22 ]] && printf OpenSSH || :)" '
+    if ! awk -v port="$SSH_PORT/tcp" -v bare="$SSH_PORT" -v openssh="$([[ $SSH_PORT == 22 ]] && printf OpenSSH || :)" '
         { sub(/^\[[[:space:]]*[0-9]+\][[:space:]]*/, "") }
-        $1 == port || (openssh != "" && $1 == openssh) {
+        $1 == port || $1 == bare || (openssh != "" && $1 == openssh) {
             sub(/[[:space:]]+#.*$/, "")
             if ($0 ~ /^[^ ]+[[:space:]]+ALLOW IN[[:space:]]+Anywhere[[:space:]]*$/) ipv4=1
             if ($0 ~ /^[^ ]+[[:space:]]+\(v6\)[[:space:]]+ALLOW IN[[:space:]]+Anywhere \(v6\)[[:space:]]*$/) ipv6=1
@@ -284,12 +295,13 @@ apply_ufw_rules() {
     while IFS= read -r number; do
         [[ -z $number ]] || ufw --force delete "$number"
     done <<< "$numbers"
-    foreign_allows 443/tcp || ufw allow 443/tcp comment rns-v2-tcp443
-    if (( UDP )); then foreign_allows 443/udp || ufw allow 443/udp comment rns-v2-udp443; fi
-    foreign_allows 80/tcp || ufw allow 80/tcp comment rns-v2-http
+    foreign_allows 443 || foreign_allows 443/tcp || ufw allow 443/tcp comment rns-v2-tcp443
+    if (( UDP )); then foreign_allows 443 || foreign_allows 443/udp || ufw allow 443/udp comment rns-v2-udp443; fi
+    foreign_allows 80 || foreign_allows 80/tcp || ufw allow 80/tcp comment rns-v2-http
     for source in "$PANEL4" "$PANEL6"; do
         [[ $source != - ]] || continue
-        ufw allow from "$source" to any port "$API_PORT" proto tcp comment rns-v2-api
+        foreign_allows "from $source to any port $API_PORT proto tcp" ||
+            ufw allow from "$source" to any port "$API_PORT" proto tcp comment rns-v2-api
     done
     if [[ ${PREVIOUS_API_PORT:-$API_PORT} != "$API_PORT" ]]; then
         for source in "${PREVIOUS_PANEL4:-$PANEL4}" "${PREVIOUS_PANEL6:-$PANEL6}"; do
